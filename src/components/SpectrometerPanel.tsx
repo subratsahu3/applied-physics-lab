@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import {
+  BookmarkPlus,
   Camera,
   CameraOff,
   Download,
+  Flame,
   Image as ImageIcon,
   Plus,
   Sparkles,
@@ -14,12 +16,17 @@ import {
   exportSpectrumCsv,
   extractStripFromRgba,
   fitCalibrationPolynomial,
+  fitPlanckTemperature,
   generateSyntheticSpectrum,
   importSpectrumCsv,
+  matchPeakToReferenceLines,
   processSpectrum,
+  REFERENCE_ELEMENT_LINES,
   SPECTROMETER_SOURCES,
   wavelengthToRgb,
+  wavelengthToRgbComponents,
   type CalibrationPoint,
+  type ReferenceElementId,
   type SpectrometerSourceId,
 } from '../physics/spectrometer';
 import {
@@ -28,6 +35,7 @@ import {
   setupHiDpiCanvas,
   useElementWidth,
 } from '../utils/ioUtils';
+import type { LabNotebookDraft } from '../utils/notebook';
 
 type InputMode = 'synthetic' | 'image' | 'webcam';
 type DisplayMode = 'intensity' | 'transmittance' | 'absorbance';
@@ -38,7 +46,14 @@ const DEFAULT_CAL_POINTS: CalibrationPoint[] = [
   { pixel: 880, wavelengthNm: defaultTrueWavelengthForPixel(880, 1024) },
 ];
 
-export function SpectrometerPanel() {
+const REFERENCE_ELEMENTS: ReferenceElementId[] = ['H', 'He', 'Hg', 'Ne', 'Na', 'Ar'];
+
+interface SpectrometerPanelProps {
+  onSaveRun?: (draft: LabNotebookDraft) => void;
+  registerSnapshot?: (getter: () => LabNotebookDraft) => void;
+}
+
+export function SpectrometerPanel({ onSaveRun, registerSnapshot }: SpectrometerPanelProps) {
   const [inputMode, setInputMode] = useState<InputMode>('synthetic');
   const [displayMode, setDisplayMode] = useState<DisplayMode>('intensity');
   const [sourceId, setSourceId] = useState<SpectrometerSourceId>('mercury');
@@ -47,6 +62,11 @@ export function SpectrometerPanel() {
   const [calOrder, setCalOrder] = useState<1 | 2>(2);
   const [calPoints, setCalPoints] = useState<CalibrationPoint[]>(DEFAULT_CAL_POINTS);
   const [prominence, setProminence] = useState<number>(0.08);
+
+  // v2 overlays & Planck blackbody fitter
+  const [enabledElements, setEnabledElements] = useState<ReferenceElementId[]>(['Hg']);
+  const [showPlanckFit, setShowPlanckFit] = useState<boolean>(true);
+  const [savedNotice, setSavedNotice] = useState<string>('');
 
   // Image mode state
   const [imageInfo, setImageInfo] = useState<string>('');
@@ -71,7 +91,6 @@ export function SpectrometerPanel() {
   const csvInputRef = useRef<HTMLInputElement>(null);
   const canvasWidth = useElementWidth(plotContainerRef, 760);
 
-  // Generate synthetic baseline & reference
   const synthetic = useMemo(
     () =>
       generateSyntheticSpectrum(sourceId, {
@@ -83,7 +102,6 @@ export function SpectrometerPanel() {
     [sourceId, slitWidthNm, noiseLevel]
   );
 
-  // Stop webcam cleanly on unmount or mode switch away from webcam
   const stopWebcam = () => {
     if (streamRef.current) {
       for (const track of streamRef.current.getTracks()) {
@@ -104,7 +122,6 @@ export function SpectrometerPanel() {
     return () => stopWebcam();
   }, [inputMode]);
 
-  // Webcam live line-scan polling
   useEffect(() => {
     if (inputMode !== 'webcam' || camStatus !== 'active') return;
     const id = window.setInterval(() => {
@@ -224,15 +241,63 @@ export function SpectrometerPanel() {
     return processSpectrum(activeRawIntensities, ref, calibration, prominence);
   }, [activeRawIntensities, synthetic.reference, calibration, prominence]);
 
-  // Draw Spectrometer Canvas
+  const planckFit = useMemo(
+    () => fitPlanckTemperature(spectrum.wavelengthsNm, spectrum.intensities),
+    [spectrum.wavelengthsNm, spectrum.intensities]
+  );
+
+  const toggleElement = (el: ReferenceElementId) => {
+    setEnabledElements((prev) =>
+      prev.includes(el) ? prev.filter((item) => item !== el) : [...prev, el]
+    );
+  };
+
+  const bestResolvingPeak = spectrum.peaks.reduce(
+    (best, p) => (p.resolvingPower > (best?.resolvingPower ?? 0) ? p : best),
+    spectrum.peaks[0]
+  );
+
+  const buildNotebookDraft = (): LabNotebookDraft => ({
+    module: 'spectrometer',
+    title:
+      inputMode === 'synthetic'
+        ? `${SPECTROMETER_SOURCES[sourceId].name}`
+        : `Spectrometer (${inputMode} capture)`,
+    summary: planckFit.valid
+      ? `Blackbody T_eff = ${planckFit.temperatureK.toFixed(0)} K (R²=${planckFit.rSquared.toFixed(3)}), ${spectrum.peaks.length} peaks`
+      : `${spectrum.peaks.length} detected peaks, R_max = ${bestResolvingPeak ? bestResolvingPeak.resolvingPower.toFixed(0) : '—'}`,
+    parameters: {
+      inputMode,
+      source: inputMode === 'synthetic' ? sourceId : inputMode,
+      slitWidthNm,
+      calibrationOrder: calibration.order,
+      calibrationRmsNm: Number(calibration.rmsResidualNm.toFixed(4)),
+      referenceElements: enabledElements.join(', ') || 'None',
+    },
+    metrics: {
+      'Detected Peaks': spectrum.peaks.length,
+      'Max Resolving Power R': bestResolvingPeak
+        ? Math.round(bestResolvingPeak.resolvingPower)
+        : 0,
+      'Top Peak (nm)': bestResolvingPeak ? bestResolvingPeak.centerNm.toFixed(2) : '—',
+      'Planck T_eff (K)': planckFit.valid ? `${planckFit.temperatureK.toFixed(0)} K` : 'Line source',
+      'Planck R^2': planckFit.rSquared.toFixed(3),
+    },
+  });
+
+  useEffect(() => {
+    registerSnapshot?.(buildNotebookDraft);
+  });
+
+  // Draw Spectrometer Canvas with aligned dual rainbow strip + element overlays + Planck curve
   useEffect(() => {
     const canvas = specCanvasRef.current;
     if (!canvas) return;
-    const height = 350;
+    const height = 385;
     const ctx = setupHiDpiCanvas(canvas, canvasWidth, height);
     if (!ctx) return;
 
-    const pad = { top: 24, right: 24, bottom: 58, left: 56 };
+    const pad = { top: 24, right: 24, bottom: 76, left: 56 };
     const plotW = Math.max(100, canvasWidth - pad.left - pad.right);
     const plotH = Math.max(80, height - pad.top - pad.bottom);
 
@@ -254,7 +319,7 @@ export function SpectrometerPanel() {
         ? 1.15
         : displayMode === 'absorbance'
           ? Math.max(1.2, ...yArr)
-          : Math.max(0.5, ...yArr) * 1.12;
+          : Math.max(0.5, ...yArr, ...(showPlanckFit && planckFit.valid ? planckFit.fittedCurve : [0])) * 1.12;
 
     const xOf = (nm: number) => pad.left + ((nm - minNm) / (maxNm - minNm)) * plotW;
     const yOf = (val: number) => pad.top + plotH - (Math.max(0, val) / maxY) * plotH;
@@ -284,22 +349,86 @@ export function SpectrometerPanel() {
       ctx.stroke();
       ctx.fillStyle = '#64748b';
       ctx.textAlign = 'center';
-      ctx.fillText(`${nm}`, x, pad.top + plotH + 34);
+      ctx.fillText(`${nm}`, x, pad.top + plotH + 50);
     }
 
-    // Visible spectrum rainbow bar underneath plot
-    const barY = pad.top + plotH + 6;
-    const barH = 12;
-    const slices = 160;
+    // Reference Element Spectral Line Overlays
+    if (enabledElements.length > 0) {
+      for (const elId of enabledElements) {
+        const meta = REFERENCE_ELEMENT_LINES[elId];
+        if (!meta) continue;
+        for (const line of meta.lines) {
+          if (line.wavelengthNm < minNm || line.wavelengthNm > maxNm) continue;
+          const x = xOf(line.wavelengthNm);
+          ctx.strokeStyle = meta.color;
+          ctx.globalAlpha = 0.45 + 0.4 * line.relativeIntensity;
+          ctx.lineWidth = 1.1;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(x, pad.top);
+          ctx.lineTo(x, pad.top + plotH);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          ctx.globalAlpha = 0.9;
+          ctx.fillStyle = meta.color;
+          ctx.font = '9px ui-monospace, monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(line.label ?? elId, x, pad.top + 10);
+          ctx.globalAlpha = 1.0;
+        }
+      }
+    }
+
+    // 1) Live Observed Spectrograph Strip (intensity-modulated 380-750 nm aligned with plot)
+    const obsStripY = pad.top + plotH + 6;
+    const obsStripH = 16;
+    const peakSignal = Math.max(0.1, ...yArr);
+    const colSamples = Math.max(120, Math.min(600, Math.floor(plotW)));
+    for (let s = 0; s < colSamples; s++) {
+      const frac = (s + 0.5) / colSamples;
+      const nm = minNm + frac * (maxNm - minNm);
+      const dataIdx = Math.min(wls.length - 1, Math.max(0, Math.round(frac * (wls.length - 1))));
+      const rel = Math.max(0, Math.min(1, yArr[dataIdx] / peakSignal));
+      const { r, g, b } = wavelengthToRgbComponents(nm);
+      const x0 = pad.left + (s / colSamples) * plotW;
+      const sw = plotW / colSamples + 0.8;
+      // Enhance faint lines subtly while preserving dark absorption gaps
+      const brightness = Math.pow(rel, 0.72);
+      ctx.fillStyle = `rgb(${Math.round(r * brightness)}, ${Math.round(g * brightness)}, ${Math.round(b * brightness)})`;
+      ctx.fillRect(x0, obsStripY, sw, obsStripH);
+    }
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(pad.left, obsStripY, plotW, obsStripH);
+
+    // 2) Calibrated 380 - 750 nm Continuous Reference Rainbow Strip directly aligned
+    const refBarY = obsStripY + obsStripH + 4;
+    const refBarH = 10;
+    const slices = 200;
     for (let s = 0; s < slices; s++) {
       const nm = minNm + ((s + 0.5) / slices) * (maxNm - minNm);
       const x0 = pad.left + (s / slices) * plotW;
-      const sw = plotW / slices + 1;
+      const sw = plotW / slices + 0.8;
       ctx.fillStyle = wavelengthToRgb(nm);
-      ctx.fillRect(x0, barY, sw, barH);
+      ctx.fillRect(x0, refBarY, sw, refBarH);
+    }
+    ctx.strokeStyle = '#1e293b';
+    ctx.strokeRect(pad.left, refBarY, plotW, refBarH);
+
+    // Mark 380 nm and 750 nm visible bounds on the rainbow strip
+    for (const boundNm of [380, 750]) {
+      if (boundNm >= minNm && boundNm <= maxNm) {
+        const bx = xOf(boundNm);
+        ctx.strokeStyle = '#94a3b8';
+        ctx.beginPath();
+        ctx.moveTo(bx, obsStripY);
+        ctx.lineTo(bx, refBarY + refBarH);
+        ctx.stroke();
+      }
     }
 
-    // Main spectrum curve with spectral fill
+    // Main spectrum curve
     ctx.beginPath();
     for (let i = 0; i < wls.length; i++) {
       const x = xOf(wls[i]);
@@ -311,6 +440,31 @@ export function SpectrometerPanel() {
     ctx.lineWidth = 1.8;
     ctx.stroke();
 
+    // Planck Blackbody Fit Curve Overlay in intensity mode
+    if (displayMode === 'intensity' && showPlanckFit && planckFit.valid) {
+      ctx.strokeStyle = '#f472b6';
+      ctx.lineWidth = 2.0;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      for (let i = 0; i < wls.length; i++) {
+        const x = xOf(wls[i]);
+        const y = yOf(planckFit.fittedCurve[i]);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = '#f472b6';
+      ctx.font = '11px ui-monospace, monospace';
+      ctx.textAlign = 'right';
+      ctx.fillText(
+        `Planck Fit: T_eff = ${planckFit.temperatureK.toFixed(0)} K (λ_max = ${planckFit.wienPeakNm.toFixed(0)} nm, R²=${planckFit.rSquared.toFixed(3)})`,
+        pad.left + plotW - 8,
+        pad.top + 24
+      );
+    }
+
     // Overlay Gaussian fits & peak markers in intensity mode
     if (displayMode === 'intensity') {
       for (const pk of spectrum.peaks) {
@@ -318,7 +472,6 @@ export function SpectrometerPanel() {
         const pxY = yOf(pk.baseline + pk.amplitude);
         const color = wavelengthToRgb(pk.centerNm);
 
-        // Gaussian curve overlay around peak
         ctx.strokeStyle = '#fbbf24';
         ctx.lineWidth = 1.2;
         ctx.beginPath();
@@ -335,7 +488,7 @@ export function SpectrometerPanel() {
         }
         ctx.stroke();
 
-        ctx.fillStyle = color;
+        ctx.fillStyle = color === 'rgb(0, 0, 0)' ? '#38bdf8' : color;
         ctx.beginPath();
         ctx.arc(pxX, pxY, 3.5, 0, Math.PI * 2);
         ctx.fill();
@@ -343,14 +496,18 @@ export function SpectrometerPanel() {
         ctx.fillStyle = '#f8fafc';
         ctx.font = '10px ui-monospace, monospace';
         ctx.textAlign = 'center';
-        ctx.fillText(`${pk.centerNm.toFixed(1)}`, pxX, Math.max(pad.top + 10, pxY - 8));
+        ctx.fillText(`${pk.centerNm.toFixed(1)}`, pxX, Math.max(pad.top + 18, pxY - 8));
       }
     }
 
     ctx.fillStyle = '#94a3b8';
     ctx.font = '11px Inter, sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('Wavelength λ (nm)', pad.left + plotW / 2, height - 6);
+    ctx.fillText(
+      'Wavelength λ (nm) — Observed Spectrograph Strip & Calibrated 380–750 nm Rainbow',
+      pad.left + plotW / 2,
+      height - 6
+    );
 
     ctx.save();
     ctx.translate(15, pad.top + plotH / 2);
@@ -363,13 +520,14 @@ export function SpectrometerPanel() {
           : 'Relative Intensity (a.u.)';
     ctx.fillText(yLabel, 0, 0);
     ctx.restore();
-  }, [spectrum, displayMode, canvasWidth]);
+  }, [spectrum, displayMode, canvasWidth, enabledElements, showPlanckFit, planckFit]);
 
-  const topPeak = spectrum.peaks[0];
-  const bestResolvingPeak = spectrum.peaks.reduce(
-    (best, p) => (p.resolvingPower > (best?.resolvingPower ?? 0) ? p : best),
-    topPeak
-  );
+  const handleSaveNotebook = () => {
+    if (!onSaveRun) return;
+    onSaveRun(buildNotebookDraft());
+    setSavedNotice('Saved to Lab Notebook');
+    window.setTimeout(() => setSavedNotice(''), 2000);
+  };
 
   return (
     <div className="module-grid">
@@ -381,11 +539,10 @@ export function SpectrometerPanel() {
               <Sparkles size={17} color="#a78bfa" />
               Diffraction Spectrometer
             </h2>
-            <p className="panel-subtitle">3-mode input + polynomial nm calibration</p>
+            <p className="panel-subtitle">Rainbow strip, element ID &amp; Planck fitter</p>
           </div>
         </div>
 
-        {/* Input Mode Selector */}
         <div className="control-group">
           <div className="control-label">
             <span>Input Source Mode</span>
@@ -423,7 +580,19 @@ export function SpectrometerPanel() {
               </div>
               <select
                 value={sourceId}
-                onChange={(e) => setSourceId(e.target.value as SpectrometerSourceId)}
+                onChange={(e) => {
+                  const next = e.target.value as SpectrometerSourceId;
+                  setSourceId(next);
+                  // Auto-highlight matching reference element for convenience
+                  if (next === 'mercury') setEnabledElements(['Hg']);
+                  else if (next === 'hydrogen') setEnabledElements(['H']);
+                  else if (next === 'helium') setEnabledElements(['He']);
+                  else if (next === 'neon') setEnabledElements(['Ne']);
+                  else if (next === 'sodium') setEnabledElements(['Na']);
+                  else if (next === 'argon') setEnabledElements(['Ar']);
+                  else if (next === 'solar') setEnabledElements(['H', 'Na']);
+                  else setEnabledElements([]);
+                }}
               >
                 {Object.values(SPECTROMETER_SOURCES).map((src) => (
                   <option key={src.id} value={src.id}>
@@ -563,6 +732,54 @@ export function SpectrometerPanel() {
 
         <hr className="divider" />
 
+        {/* Reference Element Line Overlay Selector */}
+        <div className="control-group">
+          <div className="control-label">
+            <span>Reference Element Line Overlay</span>
+            <span className="control-value">{enabledElements.length} active</span>
+          </div>
+          <div className="chip-grid">
+            {REFERENCE_ELEMENTS.map((el) => {
+              const meta = REFERENCE_ELEMENT_LINES[el];
+              const active = enabledElements.includes(el);
+              return (
+                <button
+                  key={el}
+                  type="button"
+                  className={`chip-toggle ${active ? 'active' : ''}`}
+                  style={active ? { borderColor: meta.color } : undefined}
+                  onClick={() => toggleElement(el)}
+                  title={meta.name}
+                >
+                  <span
+                    style={{
+                      width: '7px',
+                      height: '7px',
+                      borderRadius: '50%',
+                      background: meta.color,
+                    }}
+                  />
+                  {el}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="toggle-row">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+            <Flame size={14} color="#f472b6" />
+            Planck Blackbody Continuum Fit
+          </span>
+          <input
+            type="checkbox"
+            checked={showPlanckFit}
+            onChange={(e) => setShowPlanckFit(e.target.checked)}
+          />
+        </div>
+
+        <hr className="divider" />
+
         {/* Calibration Section */}
         <div className="panel-header" style={{ marginBottom: '0.5rem' }}>
           <h3 className="panel-title">Pixel-to-Wavelength Calibration</h3>
@@ -667,6 +884,12 @@ export function SpectrometerPanel() {
         </div>
 
         <div className="btn-row">
+          {onSaveRun && (
+            <button type="button" className="btn btn-sm btn-emerald" onClick={handleSaveNotebook}>
+              <BookmarkPlus size={13} />
+              Save Run
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-sm"
@@ -698,7 +921,7 @@ export function SpectrometerPanel() {
             onClick={() =>
               downloadTextFile(
                 'spectrum_analysis.json',
-                JSON.stringify({ calibration, peaks: spectrum.peaks }, null, 2),
+                JSON.stringify({ calibration, planckFit: { temperatureK: planckFit.temperatureK, wienPeakNm: planckFit.wienPeakNm, rSquared: planckFit.rSquared }, peaks: spectrum.peaks }, null, 2),
                 'application/json'
               )
             }
@@ -707,6 +930,11 @@ export function SpectrometerPanel() {
             JSON
           </button>
         </div>
+        {savedNotice && (
+          <p className="panel-subtitle" style={{ color: '#34d399' }}>
+            {savedNotice}
+          </p>
+        )}
       </div>
 
       {/* Right Visualization Column */}
@@ -729,6 +957,17 @@ export function SpectrometerPanel() {
             </div>
           </div>
           <div className="kpi-card">
+            <div className="kpi-label">Planck Blackbody T_eff</div>
+            <div className="kpi-value" style={{ color: '#f472b6' }}>
+              {planckFit.valid ? `${planckFit.temperatureK.toFixed(0)} K` : 'Line / Non-BB'}
+            </div>
+            <div className="kpi-sub">
+              {planckFit.valid
+                ? `λ_max = ${planckFit.wienPeakNm.toFixed(0)} nm | R²=${planckFit.rSquared.toFixed(3)}`
+                : `Continuum R² = ${planckFit.rSquared.toFixed(2)}`}
+            </div>
+          </div>
+          <div className="kpi-card">
             <div className="kpi-label">Calibration RMS</div>
             <div className="kpi-value" style={{ color: '#34d399' }}>
               {calibration.rmsResidualNm.toFixed(4)} nm
@@ -741,7 +980,7 @@ export function SpectrometerPanel() {
 
         <div className="canvas-box">
           <div className="panel-header">
-            <h3 className="panel-title">Calibrated Optical Spectrum</h3>
+            <h3 className="panel-title">Calibrated Optical Spectrum &amp; Spectral Strip</h3>
             <div className="btn-row">
               <div className="segmented">
                 <button
@@ -777,14 +1016,14 @@ export function SpectrometerPanel() {
             </div>
           </div>
           <div className="canvas-wrapper">
-            <canvas ref={specCanvasRef} style={{ height: '350px' }} />
+            <canvas ref={specCanvasRef} style={{ height: '385px' }} />
           </div>
         </div>
 
-        {/* Peak Table */}
+        {/* Peak Table with Element Identification */}
         <div className="panel">
           <div className="panel-header">
-            <h3 className="panel-title">Automated Gaussian Peak Table</h3>
+            <h3 className="panel-title">Automated Gaussian Peak &amp; Element Identification Table</h3>
           </div>
           <div className="data-table-wrap">
             <table className="data-table">
@@ -792,30 +1031,41 @@ export function SpectrometerPanel() {
                 <tr>
                   <th>#</th>
                   <th>Center λ₀ (nm)</th>
+                  <th>Nearest Ref Match</th>
                   <th>Amplitude</th>
                   <th>FWHM Δλ (nm)</th>
-                  <th>Resolving Power (λ/Δλ)</th>
+                  <th>R (λ/Δλ)</th>
                   <th>Fit R²</th>
                 </tr>
               </thead>
               <tbody>
                 {spectrum.peaks.length === 0 ? (
                   <tr>
-                    <td colSpan={6} style={{ color: '#64748b' }}>
+                    <td colSpan={7} style={{ color: '#64748b' }}>
                       No emission peaks detected at current prominence threshold.
                     </td>
                   </tr>
                 ) : (
-                  spectrum.peaks.map((pk, idx) => (
-                    <tr key={idx}>
-                      <td>{idx + 1}</td>
-                      <td style={{ color: '#38bdf8' }}>{pk.centerNm.toFixed(2)}</td>
-                      <td>{pk.amplitude.toFixed(3)}</td>
-                      <td>{pk.fwhmNm.toFixed(3)}</td>
-                      <td>{pk.resolvingPower.toFixed(1)}</td>
-                      <td>{pk.rSquared.toFixed(4)}</td>
-                    </tr>
-                  ))
+                  spectrum.peaks.map((pk, idx) => {
+                    const searchSet =
+                      enabledElements.length > 0 ? enabledElements : REFERENCE_ELEMENTS;
+                    const match = matchPeakToReferenceLines(pk.centerNm, searchSet, 3.0);
+                    return (
+                      <tr key={idx}>
+                        <td>{idx + 1}</td>
+                        <td style={{ color: '#38bdf8' }}>{pk.centerNm.toFixed(2)}</td>
+                        <td style={{ color: match ? REFERENCE_ELEMENT_LINES[match.element].color : '#64748b' }}>
+                          {match
+                            ? `${match.label} (${match.deltaNm >= 0 ? '+' : ''}${match.deltaNm.toFixed(2)} nm)`
+                            : 'Unmatched'}
+                        </td>
+                        <td>{pk.amplitude.toFixed(3)}</td>
+                        <td>{pk.fwhmNm.toFixed(3)}</td>
+                        <td>{pk.resolvingPower.toFixed(1)}</td>
+                        <td>{pk.rSquared.toFixed(4)}</td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>

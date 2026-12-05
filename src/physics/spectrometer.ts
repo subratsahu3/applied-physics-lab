@@ -12,10 +12,22 @@ import {
 export type SpectrometerSourceId =
   | 'mercury'
   | 'hydrogen'
+  | 'helium'
   | 'neon'
   | 'sodium'
+  | 'argon'
+  | 'tungsten'
   | 'solar'
   | 'chlorophyll';
+
+export type ReferenceElementId = 'H' | 'He' | 'Hg' | 'Ne' | 'Na' | 'Ar';
+
+export interface ReferenceElementMeta {
+  id: ReferenceElementId;
+  name: string;
+  color: string;
+  lines: SpectralLine[];
+}
 
 export interface SpectralLine {
   wavelengthNm: number;
@@ -28,8 +40,95 @@ export interface SpectrometerSourceMeta {
   name: string;
   description: string;
   lines: SpectralLine[];
-  continuumType: 'none' | 'solar_blackbody' | 'led_chlorophyll';
+  continuumType: 'none' | 'solar_blackbody' | 'tungsten_blackbody' | 'led_chlorophyll';
 }
+
+export const REFERENCE_ELEMENT_LINES: Record<ReferenceElementId, ReferenceElementMeta> = {
+  H: {
+    id: 'H',
+    name: 'Hydrogen (H)',
+    color: '#fb7185',
+    lines: [
+      { wavelengthNm: 397.01, relativeIntensity: 0.16, label: 'Hε' },
+      { wavelengthNm: 410.17, relativeIntensity: 0.28, label: 'Hδ' },
+      { wavelengthNm: 434.05, relativeIntensity: 0.48, label: 'Hγ' },
+      { wavelengthNm: 486.13, relativeIntensity: 0.74, label: 'Hβ' },
+      { wavelengthNm: 656.28, relativeIntensity: 1.0, label: 'Hα' },
+    ],
+  },
+  He: {
+    id: 'He',
+    name: 'Helium (He)',
+    color: '#fbbf24',
+    lines: [
+      { wavelengthNm: 388.86, relativeIntensity: 0.45, label: 'He 389' },
+      { wavelengthNm: 402.62, relativeIntensity: 0.35, label: 'He 403' },
+      { wavelengthNm: 447.15, relativeIntensity: 0.65, label: 'He 447' },
+      { wavelengthNm: 471.31, relativeIntensity: 0.32, label: 'He 471' },
+      { wavelengthNm: 492.19, relativeIntensity: 0.42, label: 'He 492' },
+      { wavelengthNm: 501.57, relativeIntensity: 0.58, label: 'He 502' },
+      { wavelengthNm: 587.56, relativeIntensity: 1.0, label: 'He D3' },
+      { wavelengthNm: 667.82, relativeIntensity: 0.62, label: 'He 668' },
+      { wavelengthNm: 706.52, relativeIntensity: 0.48, label: 'He 707' },
+    ],
+  },
+  Hg: {
+    id: 'Hg',
+    name: 'Mercury (Hg)',
+    color: '#38bdf8',
+    lines: [
+      { wavelengthNm: 365.02, relativeIntensity: 0.38, label: 'Hg UV' },
+      { wavelengthNm: 404.66, relativeIntensity: 0.72, label: 'Hg h' },
+      { wavelengthNm: 435.83, relativeIntensity: 0.92, label: 'Hg g' },
+      { wavelengthNm: 546.07, relativeIntensity: 1.0, label: 'Hg e' },
+      { wavelengthNm: 576.96, relativeIntensity: 0.56, label: 'Hg 577' },
+      { wavelengthNm: 579.07, relativeIntensity: 0.52, label: 'Hg 579' },
+    ],
+  },
+  Ne: {
+    id: 'Ne',
+    name: 'Neon (Ne)',
+    color: '#f97316',
+    lines: [
+      { wavelengthNm: 540.06, relativeIntensity: 0.22, label: 'Ne 540' },
+      { wavelengthNm: 585.25, relativeIntensity: 0.85, label: 'Ne 585' },
+      { wavelengthNm: 594.48, relativeIntensity: 0.48, label: 'Ne 594' },
+      { wavelengthNm: 609.62, relativeIntensity: 0.62, label: 'Ne 610' },
+      { wavelengthNm: 614.31, relativeIntensity: 0.78, label: 'Ne 614' },
+      { wavelengthNm: 633.44, relativeIntensity: 0.74, label: 'Ne 633' },
+      { wavelengthNm: 640.22, relativeIntensity: 1.0, label: 'Ne 640' },
+      { wavelengthNm: 650.65, relativeIntensity: 0.68, label: 'Ne 651' },
+      { wavelengthNm: 692.95, relativeIntensity: 0.45, label: 'Ne 693' },
+      { wavelengthNm: 703.24, relativeIntensity: 0.58, label: 'Ne 703' },
+    ],
+  },
+  Na: {
+    id: 'Na',
+    name: 'Sodium (Na)',
+    color: '#fde047',
+    lines: [
+      { wavelengthNm: 568.82, relativeIntensity: 0.14, label: 'Na 569' },
+      { wavelengthNm: 588.995, relativeIntensity: 1.0, label: 'Na D2' },
+      { wavelengthNm: 589.592, relativeIntensity: 0.56, label: 'Na D1' },
+      { wavelengthNm: 615.42, relativeIntensity: 0.12, label: 'Na 615' },
+    ],
+  },
+  Ar: {
+    id: 'Ar',
+    name: 'Argon (Ar)',
+    color: '#a78bfa',
+    lines: [
+      { wavelengthNm: 415.86, relativeIntensity: 0.55, label: 'Ar 416' },
+      { wavelengthNm: 420.07, relativeIntensity: 0.42, label: 'Ar 420' },
+      { wavelengthNm: 430.01, relativeIntensity: 0.34, label: 'Ar 430' },
+      { wavelengthNm: 451.07, relativeIntensity: 0.36, label: 'Ar 451' },
+      { wavelengthNm: 696.54, relativeIntensity: 0.88, label: 'Ar 697' },
+      { wavelengthNm: 706.72, relativeIntensity: 0.72, label: 'Ar 707' },
+      { wavelengthNm: 738.4, relativeIntensity: 0.64, label: 'Ar 738' },
+      { wavelengthNm: 750.39, relativeIntensity: 0.95, label: 'Ar 750' },
+    ],
+  },
+};
 
 export const SPECTROMETER_SOURCES: Record<SpectrometerSourceId, SpectrometerSourceMeta> = {
   mercury: {
@@ -58,6 +157,13 @@ export const SPECTROMETER_SOURCES: Record<SpectrometerSourceId, SpectrometerSour
       { wavelengthNm: 486.13, relativeIntensity: 0.74, label: 'H-beta' },
       { wavelengthNm: 656.28, relativeIntensity: 1.0, label: 'H-alpha' },
     ],
+  },
+  helium: {
+    id: 'helium',
+    name: 'Helium (He) Discharge',
+    description: 'Neutral He lines (447.2, 501.6, 587.6 D3, 667.8, 706.5 nm)',
+    continuumType: 'none',
+    lines: REFERENCE_ELEMENT_LINES.He.lines,
   },
   neon: {
     id: 'neon',
@@ -88,6 +194,20 @@ export const SPECTROMETER_SOURCES: Record<SpectrometerSourceId, SpectrometerSour
       { wavelengthNm: 589.592, relativeIntensity: 0.56, label: 'Na D1' },
       { wavelengthNm: 615.42, relativeIntensity: 0.12, label: 'Na 615' },
     ],
+  },
+  argon: {
+    id: 'argon',
+    name: 'Argon (Ar) Calibration Lamp',
+    description: 'Near-UV/Red Ar calibration lines (415.9, 696.5, 706.7, 750.4 nm)',
+    continuumType: 'none',
+    lines: REFERENCE_ELEMENT_LINES.Ar.lines,
+  },
+  tungsten: {
+    id: 'tungsten',
+    name: 'Tungsten Halogen Filament (2900 K)',
+    description: 'Incandescent 2900 K blackbody continuum for Planck temperature fitting',
+    continuumType: 'tungsten_blackbody',
+    lines: [],
   },
   solar: {
     id: 'solar',
@@ -321,6 +441,14 @@ export function generateSyntheticSpectrum(
         }
       }
       val = continuum;
+    } else if (meta.continuumType === 'tungsten_blackbody') {
+      // Normalized 2900 K Planck continuum across visible (relative to 750 nm)
+      const T = 2900;
+      const lamM = nm * 1e-9;
+      const c2 = 0.01438777;
+      const rawPlanck = 1 / (lamM ** 5 * (Math.exp(c2 / (lamM * T)) - 1));
+      const refPlanck = 1 / ((750e-9) ** 5 * (Math.exp(c2 / (750e-9 * T)) - 1));
+      val = 0.92 * safeDiv(rawPlanck, refPlanck, 0.5);
     } else if (meta.continuumType === 'led_chlorophyll') {
       // Blue LED pump at 450 nm + yellow YAG phosphor broad emission + Chl-a Soret/Q-band absorption + 683 nm fluorescence
       const ledPump = 0.78 * safeExp(-0.5 * ((nm - 450) / 11) ** 2);
@@ -574,9 +702,17 @@ export function extractStripFromRgba(
   return strip;
 }
 
-/** Convert wavelength (380 - 750 nm) to approximate visible CSS RGB color */
-export function wavelengthToRgb(nm: number): string {
-  const w = safeFinite(nm, 550);
+/**
+ * Convert wavelength in [380, 750] nm to clamped RGB components in [0, 255].
+ * Wavelengths outside [380, 750] nm smoothly clamp to black (0, 0, 0).
+ */
+export function wavelengthToRgbComponents(nm: number): { r: number; g: number; b: number } {
+  if (!Number.isFinite(nm)) return { r: 0, g: 0, b: 0 };
+  const w = nm;
+  if (w < 380 || w > 750) {
+    return { r: 0, g: 0, b: 0 };
+  }
+
   let r = 0;
   let g = 0;
   let b = 0;
@@ -600,22 +736,254 @@ export function wavelengthToRgb(nm: number): string {
     r = 1;
     g = -(w - 645) / (645 - 580);
     b = 0;
-  } else if (w >= 645 && w <= 780) {
+  } else {
     r = 1;
     g = 0;
     b = 0;
-  } else {
-    return '#94a3b8';
   }
 
   let factor = 1.0;
-  if (w >= 380 && w < 420) factor = 0.3 + (0.7 * (w - 380)) / (420 - 380);
-  else if (w > 700 && w <= 780) factor = 0.3 + (0.7 * (780 - w)) / (780 - 700);
+  if (w < 420) factor = 0.25 + (0.75 * (w - 380)) / (420 - 380);
+  else if (w > 700) factor = 0.25 + (0.75 * (750 - w)) / (750 - 700);
 
-  const R = Math.round(255 * Math.pow(r * factor, 0.8));
-  const G = Math.round(255 * Math.pow(g * factor, 0.8));
-  const B = Math.round(255 * Math.pow(b * factor, 0.8));
-  return `rgb(${R}, ${G}, ${B})`;
+  return {
+    r: Math.round(clamp(255 * Math.pow(Math.max(0, r * factor), 0.8), 0, 255)),
+    g: Math.round(clamp(255 * Math.pow(Math.max(0, g * factor), 0.8), 0, 255)),
+    b: Math.round(clamp(255 * Math.pow(Math.max(0, b * factor), 0.8), 0, 255)),
+  };
+}
+
+/** Convert wavelength (380 - 750 nm) to approximate visible CSS RGB color */
+export function wavelengthToRgb(nm: number): string {
+  const { r, g, b } = wavelengthToRgbComponents(nm);
+  return `rgb(${r}, ${g}, ${b})`;
+}
+
+/* ============================================================================
+ * Reference Element Line Matching & Planck Blackbody Temperature Fitter (v2)
+ * ========================================================================== */
+
+export interface ReferenceLineMatch {
+  element: ReferenceElementId;
+  lineWavelengthNm: number;
+  label: string;
+  deltaNm: number;
+}
+
+export function matchPeakToReferenceLines(
+  peakNm: number,
+  elements: ReferenceElementId[],
+  toleranceNm = 2.5
+): ReferenceLineMatch | null {
+  if (!Number.isFinite(peakNm) || elements.length === 0) return null;
+  let best: ReferenceLineMatch | null = null;
+  let bestAbs = Math.max(0.1, toleranceNm);
+
+  for (const el of elements) {
+    const meta = REFERENCE_ELEMENT_LINES[el];
+    if (!meta) continue;
+    for (const line of meta.lines) {
+      const delta = peakNm - line.wavelengthNm;
+      if (Math.abs(delta) <= bestAbs) {
+        bestAbs = Math.abs(delta);
+        best = {
+          element: el,
+          lineWavelengthNm: line.wavelengthNm,
+          label: line.label ?? `${el} ${line.wavelengthNm.toFixed(1)}`,
+          deltaNm: delta,
+        };
+      }
+    }
+  }
+  return best;
+}
+
+export const PLANCK_C2_M_K = 0.0143877688; // hc / k_B in m * K
+export const WIEN_DISPLACEMENT_NM_K = 2897771.955; // b in nm * K
+
+/**
+ * Compute Planck spectral radiance B_lambda(T) normalized to 1.0 at Wien's peak lambda_max = b / T.
+ */
+export function planckSpectralRadianceNormalized(wavelengthNm: number, temperatureK: number): number {
+  const lamNm = clamp(wavelengthNm, 50, 20000);
+  const T = clamp(temperatureK, 300, 30000);
+  const peakLamNm = WIEN_DISPLACEMENT_NM_K / T;
+
+  const x = clamp(PLANCK_C2_M_K / (lamNm * 1e-9 * T), 1e-4, 80);
+  const xPeak = clamp(PLANCK_C2_M_K / (peakLamNm * 1e-9 * T), 1e-4, 80);
+
+  const ratio =
+    Math.pow(peakLamNm / lamNm, 5) * safeDiv(Math.exp(xPeak) - 1, Math.exp(x) - 1, 0);
+  return clamp(safeFinite(ratio, 0), 0, 1.5);
+}
+
+export interface PlanckFitResult {
+  temperatureK: number;
+  wienPeakNm: number;
+  scale: number;
+  rSquared: number;
+  fittedCurve: number[];
+  valid: boolean;
+}
+
+/**
+ * Fit continuum spectrum to Planck blackbody curve B_lambda(T) over visible/NIR wavelengths.
+ * Uses coarse-to-fine golden-section search + asymmetric continuum weighting to ignore
+ * narrow Fraunhofer absorption dips while remaining unbiased on smooth blackbody curves.
+ */
+export function fitPlanckTemperature(
+  wavelengthsNm: number[],
+  intensities: number[],
+  minTempK = 1200,
+  maxTempK = 15000
+): PlanckFitResult {
+  const n = Math.min(wavelengthsNm.length, intensities.length);
+  const emptyCurve = new Array<number>(n).fill(0);
+  if (n < 10) {
+    return {
+      temperatureK: 5778,
+      wienPeakNm: WIEN_DISPLACEMENT_NM_K / 5778,
+      scale: 0,
+      rSquared: 0,
+      fittedCurve: emptyCurve,
+      valid: false,
+    };
+  }
+
+  const indices: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const wl = wavelengthsNm[i];
+    const y = intensities[i];
+    if (Number.isFinite(wl) && Number.isFinite(y) && wl >= 360 && wl <= 1100 && y >= 0) {
+      indices.push(i);
+    }
+  }
+
+  if (indices.length < 10) {
+    return {
+      temperatureK: 5778,
+      wienPeakNm: WIEN_DISPLACEMENT_NM_K / 5778,
+      scale: 0,
+      rSquared: 0,
+      fittedCurve: emptyCurve,
+      valid: false,
+    };
+  }
+
+  const weights = new Float64Array(indices.length).fill(1);
+
+  const evalLossForTemp = (T: number): { sse: number; scale: number } => {
+    let sbb = 0;
+    let syb = 0;
+    const basis = new Float64Array(indices.length);
+    for (let k = 0; k < indices.length; k++) {
+      const idx = indices[k];
+      const b = planckSpectralRadianceNormalized(wavelengthsNm[idx], T);
+      basis[k] = b;
+      const w = weights[k];
+      sbb += w * b * b;
+      syb += w * intensities[idx] * b;
+    }
+    const scale = Math.max(0, safeDiv(syb, sbb, 0));
+    let sse = 0;
+    for (let k = 0; k < indices.length; k++) {
+      const idx = indices[k];
+      const r = intensities[idx] - scale * basis[k];
+      sse += weights[k] * r * r;
+    }
+    return { sse, scale };
+  };
+
+  const findBestTemp = (): { T: number; scale: number } => {
+    const lo = clamp(minTempK, 500, 20000);
+    const hi = Math.max(lo + 200, clamp(maxTempK, 600, 25000));
+    let bestT = 5000;
+    let bestSse = Infinity;
+
+    const steps = 60;
+    for (let s = 0; s <= steps; s++) {
+      const T = lo + (s / steps) * (hi - lo);
+      const res = evalLossForTemp(T);
+      if (res.sse < bestSse) {
+        bestSse = res.sse;
+        bestT = T;
+      }
+    }
+
+    const span = (hi - lo) / steps;
+    let a = Math.max(lo, bestT - span);
+    let b = Math.min(hi, bestT + span);
+    const phi = (Math.sqrt(5) - 1) / 2;
+    let c = b - phi * (b - a);
+    let d = a + phi * (b - a);
+    let fc = evalLossForTemp(c).sse;
+    let fd = evalLossForTemp(d).sse;
+
+    for (let iter = 0; iter < 30; iter++) {
+      if (fc < fd) {
+        b = d;
+        d = c;
+        fd = fc;
+        c = b - phi * (b - a);
+        fc = evalLossForTemp(c).sse;
+      } else {
+        a = c;
+        c = d;
+        fc = fd;
+        d = a + phi * (b - a);
+        fd = evalLossForTemp(d).sse;
+      }
+    }
+    const finalT = 0.5 * (a + b);
+    const finalRes = evalLossForTemp(finalT);
+    return { T: finalT, scale: finalRes.scale };
+  };
+
+  // Pass 1: unweighted fit
+  let { T, scale } = findBestTemp();
+
+  // Pass 2: gently downweight sharp absorption dips (> 12% below continuum) so Fraunhofer lines
+  // do not bias solar continuum temperature, while keeping smooth noisy Planck spectra untouched.
+  let dipCount = 0;
+  for (let k = 0; k < indices.length; k++) {
+    const idx = indices[k];
+    const pred = scale * planckSpectralRadianceNormalized(wavelengthsNm[idx], T);
+    if (pred > 0.1 && intensities[idx] < pred * 0.85) {
+      weights[k] = 0.15;
+      dipCount++;
+    }
+  }
+  if (dipCount > 0 && dipCount < indices.length * 0.35) {
+    const refined = findBestTemp();
+    T = refined.T;
+    scale = refined.scale;
+  }
+
+  let meanY = 0;
+  for (const idx of indices) meanY += intensities[idx];
+  meanY /= indices.length;
+
+  let sse = 0;
+  let sst = 0;
+  const fittedCurve = new Array<number>(n);
+  for (let i = 0; i < n; i++) {
+    fittedCurve[i] = safeFinite(scale * planckSpectralRadianceNormalized(wavelengthsNm[i], T), 0);
+  }
+  for (const idx of indices) {
+    sse += (intensities[idx] - fittedCurve[idx]) ** 2;
+    sst += (intensities[idx] - meanY) ** 2;
+  }
+
+  const rSquared = clamp(1 - safeDiv(sse, sst, 0), 0, 1);
+
+  return {
+    temperatureK: safeFinite(T, 5778),
+    wienPeakNm: safeFinite(WIEN_DISPLACEMENT_NM_K / T, 501.5),
+    scale: safeFinite(scale, 0),
+    rSquared,
+    fittedCurve,
+    valid: rSquared > 0.35,
+  };
 }
 
 export function exportSpectrumCsv(data: SpectrumData): string {

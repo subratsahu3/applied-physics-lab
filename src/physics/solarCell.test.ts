@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
+  compareSolarMaterials,
   computeShockleyOperatingParams,
+  computeShockleyQueisserCurve,
+  computeShockleyQueisserLimit,
   DEFAULT_SOLAR_PARAMS,
   exportSolarCsv,
   extractSolarKpisFromSweep,
   importSolarCsv,
+  simulateIrradianceFamily,
   simulateSolarCell,
   solveShockleyCurrent,
 } from './solarCell';
@@ -64,5 +68,38 @@ describe('solarCell Shockley Newton-Raphson solver', () => {
     expect(kpis.vocV).toBeCloseTo(sim.kpis.vocV, 3);
     expect(kpis.iscA).toBeCloseTo(sim.kpis.iscA, 3);
     expect(kpis.pMaxW).toBeCloseTo(sim.kpis.pMaxW, 3);
+  });
+
+  it('computes Shockley-Queisser detailed balance limit peaking near Eg ~ 1.34 eV (~33%)', () => {
+    const sqPeak = computeShockleyQueisserLimit(1.34, 298.15);
+    expect(sqPeak.sqEfficiencyPct).toBeGreaterThan(31.0);
+    expect(sqPeak.sqEfficiencyPct).toBeLessThan(35.0);
+
+    const curve = computeShockleyQueisserCurve(0.5, 2.8, 70, 298.15);
+    const maxPt = curve.reduce((best, p) =>
+      p.sqEfficiencyPct > best.sqEfficiencyPct ? p : best
+    );
+    expect(maxPt.bandgapEv).toBeGreaterThan(1.18);
+    expect(maxPt.bandgapEv).toBeLessThan(1.48);
+    expect(maxPt.sqEfficiencyPct).toBeGreaterThan(31.5);
+    expect(maxPt.sqEfficiencyPct).toBeLessThan(35.0);
+  });
+
+  it('generates multi-sweep irradiance family and 4-material comparison below SQ ceiling', () => {
+    const family = simulateIrradianceFamily(DEFAULT_SOLAR_PARAMS, [200, 400, 600, 800, 1000]);
+    expect(family.length).toBe(5);
+    for (let i = 1; i < family.length; i++) {
+      expect(family[i].simulation.kpis.iscA).toBeGreaterThan(
+        family[i - 1].simulation.kpis.iscA
+      );
+    }
+
+    const comparison = compareSolarMaterials(DEFAULT_SOLAR_PARAMS);
+    expect(comparison.length).toBe(4);
+    for (const item of comparison) {
+      expect(item.simulation.kpis.efficiencyPct).toBeLessThan(item.sqLimit.sqEfficiencyPct);
+      expect(item.sqLimit.measuredToSqPct).toBeGreaterThan(0);
+      expect(item.sqLimit.measuredToSqPct).toBeLessThan(100);
+    }
   });
 });

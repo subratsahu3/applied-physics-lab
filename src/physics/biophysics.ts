@@ -214,6 +214,134 @@ export function exportHodgkinHuxleyCsv(trace: HodgkinHuxleyTrace): string {
   return [header, ...lines].join('\n');
 }
 
+export interface NullclinePoint {
+  voltageMv: number;
+  nNullcline: number;
+  vNullcline: number | null;
+}
+
+/**
+ * Compute (V_m, n) phase-plane nullclines for the 2D Rinzel-reduced Hodgkin-Huxley slice:
+ *   n-nullcline: n = n_inf(V)
+ *   V-nullcline: n = ((I_stim - g_Na * m_inf(V)^3 * h0 * (V - E_Na) - g_L * (V - E_L)) / (g_K * (V - E_K)))^(1/4)
+ */
+export function computeHodgkinHuxleyNullclines(
+  params: HodgkinHuxleyParams,
+  vMin = -90,
+  vMax = 55,
+  numPoints = 150
+): NullclinePoint[] {
+  const gNaMax = params.ttxBlocked ? 0 : HH_G_NA;
+  const gKMax = params.teaBlocked ? 0 : HH_G_K;
+  const iStim = clamp(params.stimCurrentUaCm2, -50, 150);
+
+  // Resting inactivation h0 at V = -65 mV
+  const rRest = hhRates(-65.0);
+  const h0 = rRest.alphaH / (rRest.alphaH + rRest.betaH);
+
+  const count = Math.max(20, Math.floor(numPoints));
+  const out: NullclinePoint[] = [];
+
+  for (let i = 0; i < count; i++) {
+    const v = vMin + (i / (count - 1)) * (vMax - vMin);
+    const r = hhRates(v);
+    const mInf = safeDiv(r.alphaM, r.alphaM + r.betaM, 0);
+    const nInf = clamp(safeDiv(r.alphaN, r.alphaN + r.betaN, 0), 0, 1);
+
+    let vNull: number | null = null;
+    if (gKMax > 0 && Math.abs(v - HH_E_K) > 0.4) {
+      const iNaFast = gNaMax * Math.pow(mInf, 3) * h0 * (v - HH_E_NA);
+      const iLeak = HH_G_L * (v - HH_E_L);
+      const n4 = (iStim - iNaFast - iLeak) / (gKMax * (v - HH_E_K));
+      if (Number.isFinite(n4) && n4 >= 0 && n4 <= 1.2) {
+        vNull = clamp(Math.pow(n4, 0.25), 0, 1);
+      }
+    }
+
+    out.push({
+      voltageMv: safeFinite(v, -65),
+      nNullcline: safeFinite(nInf, 0),
+      vNullcline: vNull,
+    });
+  }
+  return out;
+}
+
+export interface FICurvePoint {
+  currentUaCm2: number;
+  firingRateHz: number;
+  spikeCount: number;
+}
+
+export interface FICurveResult {
+  points: FICurvePoint[];
+  rheobaseUaCm2: number | null;
+}
+
+/**
+ * Compute steady-state firing rate f (Hz) vs injected current I_stim (uA/cm^2)
+ * using long-pulse RK4 integration and post-transient inter-spike intervals.
+ */
+export function computeHodgkinHuxleyFICurve(
+  params: HodgkinHuxleyParams,
+  currentsUaCm2: number[] = [0, 2, 4, 5, 6, 7, 8, 10, 12, 15, 20, 25, 30, 35, 40]
+): FICurveResult {
+  const points: FICurvePoint[] = [];
+  let rheobaseUaCm2: number | null = null;
+
+  for (const rawCurrent of currentsUaCm2) {
+    const current = clamp(rawCurrent, -20, 120);
+    const durationMs = 200;
+    const pulseStartMs = 5;
+    const pulseDurationMs = 190;
+    const trace = simulateHodgkinHuxley(
+      {
+        ...params,
+        durationMs,
+        pulseStartMs,
+        pulseDurationMs,
+        stimCurrentUaCm2: current,
+      },
+      0.03
+    );
+
+    // Find action potential peaks after initial 30 ms transient
+    const peakTimes: number[] = [];
+    const vs = trace.voltageMv;
+    const ts = trace.timesMs;
+    for (let i = 1; i < vs.length - 1; i++) {
+      if (ts[i] < 30 || ts[i] > pulseStartMs + pulseDurationMs) continue;
+      if (vs[i] > 0 && vs[i] >= vs[i - 1] && vs[i] > vs[i + 1]) {
+        if (peakTimes.length === 0 || ts[i] - peakTimes[peakTimes.length - 1] >= 2.0) {
+          peakTimes.push(ts[i]);
+        }
+      }
+    }
+
+    let firingRateHz = 0;
+    if (peakTimes.length >= 2) {
+      let isiSum = 0;
+      for (let k = 1; k < peakTimes.length; k++) {
+        isiSum += peakTimes[k] - peakTimes[k - 1];
+      }
+      const meanIsiMs = isiSum / (peakTimes.length - 1);
+      firingRateHz = safeDiv(1000, meanIsiMs, 0);
+    }
+
+    if (firingRateHz > 0 && rheobaseUaCm2 === null) {
+      rheobaseUaCm2 = current;
+    }
+
+    points.push({
+      currentUaCm2: current,
+      firingRateHz: safeFinite(firingRateHz, 0),
+      spikeCount: peakTimes.length,
+    });
+  }
+
+  return { points, rheobaseUaCm2 };
+}
+
 /* ============================================================================
  * Instrument B: Optical Tweezers Brownian Calibration (Langevin + FFT PSD)
  * ========================================================================== */
@@ -242,6 +370,13 @@ export interface PsdPoint {
   freqHz: number;
   psdNm2Hz: number;
   lorentzianFitNm2Hz: number;
+  logResidual?: number;
+}
+
+export interface PositionHistogramBin {
+  binCenterNm: number;
+  empiricalDensity: number;
+  boltzmannTheoryDensity: number;
 }
 
 export interface TweezersResult {
@@ -255,6 +390,12 @@ export interface TweezersResult {
   calibratedStiffnessPnUm: number;
   equipartitionStiffnessPnUm: number;
   rmsDisplacementNm: number;
+  stiffnessDiscrepancyPct: number;
+  equipartitionAgreement: 'EXCELLENT' | 'GOOD' | 'CHECK';
+  residualMeanLog: number;
+  residualStdLog: number;
+  expectedResidualStdLog: number;
+  positionHistogram: PositionHistogramBin[];
 }
 
 /**
@@ -365,6 +506,7 @@ export function simulateOpticalTweezers(
   const positionsNm: number[] = [];
 
   let sumX2Nm2 = 0;
+  const allPositionsNm = new Float64Array(totalSamples);
 
   for (let b = 0; b < nBlocks; b++) {
     for (let i = 0; i < N; i++) {
@@ -375,6 +517,7 @@ export function simulateOpticalTweezers(
       sumX2Nm2 += xNm * xNm;
 
       const globalIdx = b * N + i;
+      allPositionsNm[globalIdx] = xNm;
       if (globalIdx < previewLimit) {
         timesMs.push(globalIdx * dt * 1000);
         positionsNm.push(safeFinite(xNm, 0));
@@ -404,15 +547,21 @@ export function simulateOpticalTweezers(
   const { s0, fc } = fitLorentzianPsd(freqsRaw, psdRaw);
 
   const psd: PsdPoint[] = [];
+  let sumLogRes = 0;
+  let sumLogRes2 = 0;
   for (let k = 1; k < halfN; k++) {
     const f = k * df;
     if (f > 0.45 * fs) break;
     const val = psdAccum[k] / nBlocks;
     const fitVal = s0 / (1 + (f / fc) ** 2);
+    const logRes = Math.log(Math.max(1e-18, val)) - Math.log(Math.max(1e-18, fitVal));
+    sumLogRes += logRes;
+    sumLogRes2 += logRes * logRes;
     psd.push({
       freqHz: safeFinite(f, 0),
       psdNm2Hz: safeFinite(val, 0),
       lorentzianFitNm2Hz: safeFinite(fitVal, 0),
+      logResidual: safeFinite(logRes, 0),
     });
   }
 
@@ -422,6 +571,47 @@ export function simulateOpticalTweezers(
 
   const meanX2M2 = (sumX2Nm2 / totalSamples) * 1e-18;
   const equipartitionStiffnessPnUm = safeDiv(K_B * tempK, meanX2M2, kappaSi) * 1e6;
+  const rmsDisplacementNm = Math.sqrt(Math.max(0, sumX2Nm2 / totalSamples));
+
+  const stiffnessDiscrepancyPct = safeDiv(
+    equipartitionStiffnessPnUm - calibratedStiffnessPnUm,
+    calibratedStiffnessPnUm,
+    0
+  ) * 100;
+  const absDisc = Math.abs(stiffnessDiscrepancyPct);
+  const equipartitionAgreement: 'EXCELLENT' | 'GOOD' | 'CHECK' =
+    absDisc <= 10 ? 'EXCELLENT' : absDisc <= 22 ? 'GOOD' : 'CHECK';
+
+  const psdCount = Math.max(1, psd.length);
+  const residualMeanLog = sumLogRes / psdCount;
+  const residualVarLog = Math.max(0, sumLogRes2 / psdCount - residualMeanLog * residualMeanLog);
+  const residualStdLog = Math.sqrt(residualVarLog);
+  const expectedResidualStdLog = 1 / Math.sqrt(nBlocks);
+
+  // Build empirical vs Boltzmann equilibrium position histogram over [-3.5 sigma, +3.5 sigma]
+  const nBins = 24;
+  const sigmaTheoryNm = Math.max(1, sigmaThermM * 1e9);
+  const rangeNm = 3.5 * sigmaTheoryNm;
+  const binWidth = (2 * rangeNm) / nBins;
+  const histCounts = new Array<number>(nBins).fill(0);
+  for (let i = 0; i < totalSamples; i++) {
+    const x = allPositionsNm[i];
+    if (x < -rangeNm || x > rangeNm) continue;
+    const idx = Math.min(nBins - 1, Math.max(0, Math.floor((x + rangeNm) / binWidth)));
+    histCounts[idx]++;
+  }
+  const positionHistogram: PositionHistogramBin[] = histCounts.map((cnt, idx) => {
+    const binCenterNm = -rangeNm + (idx + 0.5) * binWidth;
+    const empiricalDensity = cnt / (totalSamples * binWidth);
+    const boltzmannTheoryDensity =
+      (1 / (Math.sqrt(2 * Math.PI) * sigmaTheoryNm)) *
+      safeExp(-0.5 * (binCenterNm / sigmaTheoryNm) ** 2);
+    return {
+      binCenterNm: safeFinite(binCenterNm, 0),
+      empiricalDensity: safeFinite(empiricalDensity, 0),
+      boltzmannTheoryDensity: safeFinite(boltzmannTheoryDensity, 0),
+    };
+  });
 
   return {
     timesMs,
@@ -433,7 +623,13 @@ export function simulateOpticalTweezers(
     fittedS0Nm2Hz: safeFinite(s0, 0),
     calibratedStiffnessPnUm: safeFinite(calibratedStiffnessPnUm, params.stiffnessPnUm),
     equipartitionStiffnessPnUm: safeFinite(equipartitionStiffnessPnUm, params.stiffnessPnUm),
-    rmsDisplacementNm: Math.sqrt(Math.max(0, sumX2Nm2 / totalSamples)),
+    rmsDisplacementNm: safeFinite(rmsDisplacementNm, 0),
+    stiffnessDiscrepancyPct: safeFinite(stiffnessDiscrepancyPct, 0),
+    equipartitionAgreement,
+    residualMeanLog: safeFinite(residualMeanLog, 0),
+    residualStdLog: safeFinite(residualStdLog, 0),
+    expectedResidualStdLog: safeFinite(expectedResidualStdLog, 0.2),
+    positionHistogram,
   };
 }
 

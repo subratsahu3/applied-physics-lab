@@ -3,10 +3,13 @@ import {
   analyzeMuonDecayEvents,
   computeDetectorRates,
   computeFermiConstant,
+  computeLeadAttenuation,
   DEFAULT_MUON_CONFIG,
   exportMuonEventsCsv,
+  fitZenithCosPowerLaw,
   generateSyntheticMuonDataset,
   importMuonEventsCsv,
+  simulateZenithSurvey,
   TRUE_MUON_LIFETIME_US,
 } from './muonDetector';
 
@@ -68,5 +71,36 @@ describe('muonDetector physics engine', () => {
     });
     expect(Number.isFinite(safeRates.coincidenceRateHz)).toBe(true);
     expect(Number.isFinite(safeRates.accidentalRateHz)).toBe(true);
+  });
+
+  it('recovers cos^n(theta) exponent n via nonlinear regression and attenuates with Pb thickness', () => {
+    const angles = [0, 10, 20, 30, 40, 50, 60, 70, 80];
+    const noiseless = angles.map((deg) => {
+      const rate = 4.5 * Math.pow(Math.cos((deg * Math.PI) / 180), 2.15);
+      return { angleDeg: deg, rateHz: rate, rateErrHz: Math.max(0.02, Math.sqrt(rate) * 0.05) };
+    });
+    const exactFit = fitZenithCosPowerLaw(noiseless);
+    expect(exactFit.converged).toBe(true);
+    expect(exactFit.fittedI0Hz).toBeCloseTo(4.5, 3);
+    expect(exactFit.fittedExponentN).toBeCloseTo(2.15, 3);
+    expect(exactFit.chi2).toBeLessThan(1e-6);
+
+    const survey = simulateZenithSurvey(DEFAULT_MUON_CONFIG, {
+      leadThicknessCm: 0,
+      exposureSecPerAngle: 300,
+      seed: 12345,
+    });
+    expect(survey.points.length).toBe(9);
+    expect(survey.fit.fittedExponentN).toBeGreaterThan(1.75);
+    expect(survey.fit.fittedExponentN).toBeLessThan(2.25);
+    expect(survey.fit.chi2Reduced).toBeGreaterThan(0);
+    expect(survey.fit.chi2Reduced).toBeLessThan(3.5);
+
+    const pb0 = computeLeadAttenuation(0, 0);
+    const pb5 = computeLeadAttenuation(5, 0);
+    const pb20 = computeLeadAttenuation(20, 0);
+    expect(pb0.transmission).toBe(1);
+    expect(pb5.transmission).toBeLessThan(pb0.transmission);
+    expect(pb20.transmission).toBeLessThan(pb5.transmission);
   });
 });

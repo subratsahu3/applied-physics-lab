@@ -1,6 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Brain, Download, Image as ImageIcon, Microscope, RefreshCw } from 'lucide-react';
 import {
+  BookmarkPlus,
+  Brain,
+  Download,
+  Image as ImageIcon,
+  Microscope,
+  RefreshCw,
+} from 'lucide-react';
+import {
+  computeHodgkinHuxleyFICurve,
+  computeHodgkinHuxleyNullclines,
   DEFAULT_HH_PARAMS,
   DEFAULT_TWEEZERS_PARAMS,
   exportHodgkinHuxleyCsv,
@@ -16,18 +25,28 @@ import {
   setupHiDpiCanvas,
   useElementWidth,
 } from '../utils/ioUtils';
+import type { LabNotebookDraft } from '../utils/notebook';
 
 type BioInstrument = 'hodgkin-huxley' | 'optical-tweezers';
+type HhBottomView = 'currents' | 'gates' | 'phase-plane' | 'fi-curve';
+type TwBottomView = 'psd' | 'residuals' | 'boltzmann';
 
-export function BiophysicsPanel() {
+interface BiophysicsPanelProps {
+  onSaveRun?: (draft: LabNotebookDraft) => void;
+  registerSnapshot?: (getter: () => LabNotebookDraft) => void;
+}
+
+export function BiophysicsPanel({ onSaveRun, registerSnapshot }: BiophysicsPanelProps) {
   const [instrument, setInstrument] = useState<BioInstrument>('hodgkin-huxley');
 
   // Instrument A: Hodgkin-Huxley
   const [hhParams, setHhParams] = useState<HodgkinHuxleyParams>(DEFAULT_HH_PARAMS);
-  const [bottomView, setBottomView] = useState<'currents' | 'gates'>('currents');
+  const [hhBottomView, setHhBottomView] = useState<HhBottomView>('currents');
 
   // Instrument B: Optical Tweezers
   const [twParams, setTwParams] = useState<TweezersParams>(DEFAULT_TWEEZERS_PARAMS);
+  const [twBottomView, setTwBottomView] = useState<TwBottomView>('psd');
+  const [savedNotice, setSavedNotice] = useState<string>('');
 
   const plotContainerRef = useRef<HTMLDivElement>(null);
   const topCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -35,13 +54,73 @@ export function BiophysicsPanel() {
   const canvasWidth = useElementWidth(plotContainerRef, 760);
 
   const hhTrace = useMemo(() => simulateHodgkinHuxley(hhParams, 0.025), [hhParams]);
+  const hhNullclines = useMemo(
+    () => (hhBottomView === 'phase-plane' ? computeHodgkinHuxleyNullclines(hhParams) : []),
+    [hhParams, hhBottomView]
+  );
+  const hhFICurve = useMemo(
+    () =>
+      hhBottomView === 'fi-curve'
+        ? computeHodgkinHuxleyFICurve(hhParams)
+        : { points: [], rheobaseUaCm2: null },
+    [hhParams, hhBottomView]
+  );
+
   const tweezersRes = useMemo(() => simulateOpticalTweezers(twParams, 28, 1024), [twParams]);
+
+  const buildNotebookDraft = (): LabNotebookDraft => {
+    if (instrument === 'hodgkin-huxley') {
+      return {
+        module: 'biophysics',
+        title: `Patch-Clamp HH (I=${hhParams.stimCurrentUaCm2.toFixed(1)} μA/cm², ${hhParams.temperatureC.toFixed(1)}°C)`,
+        summary: `${hhTrace.spikeCount} APs, V_peak = ${hhTrace.peakVoltageMv.toFixed(1)} mV${hhParams.ttxBlocked ? ' [TTX]' : ''}${hhParams.teaBlocked ? ' [TEA]' : ''}`,
+        parameters: {
+          instrument: 'Hodgkin-Huxley Patch Clamp',
+          stimCurrentUaCm2: hhParams.stimCurrentUaCm2,
+          pulseDurationMs: hhParams.pulseDurationMs,
+          temperatureC: hhParams.temperatureC,
+          ttxBlocked: hhParams.ttxBlocked,
+          teaBlocked: hhParams.teaBlocked,
+        },
+        metrics: {
+          'Action Potentials': hhTrace.spikeCount,
+          'Peak Voltage (mV)': hhTrace.peakVoltageMv.toFixed(1),
+          'Resting Voltage (mV)': hhTrace.restingVoltageMv.toFixed(1),
+        },
+      };
+    }
+
+    return {
+      module: 'biophysics',
+      title: `Optical Tweezers (κ=${twParams.stiffnessPnUm} pN/μm, a=${twParams.beadRadiusUm.toFixed(2)} μm)`,
+      summary: `κ_PSD = ${tweezersRes.calibratedStiffnessPnUm.toFixed(1)} vs κ_eq = ${tweezersRes.equipartitionStiffnessPnUm.toFixed(1)} pN/μm (${tweezersRes.stiffnessDiscrepancyPct.toFixed(1)}% diff)`,
+      parameters: {
+        instrument: 'Optical Tweezers Brownian Trap',
+        nominalStiffnessPnUm: twParams.stiffnessPnUm,
+        beadRadiusUm: twParams.beadRadiusUm,
+        temperatureC: twParams.temperatureC,
+        viscosityMpaS: twParams.viscosityMpaS,
+      },
+      metrics: {
+        'κ_PSD (pN/μm)': tweezersRes.calibratedStiffnessPnUm.toFixed(2),
+        'κ_equipartition (pN/μm)': tweezersRes.equipartitionStiffnessPnUm.toFixed(2),
+        'Discrepancy (%)': `${tweezersRes.stiffnessDiscrepancyPct.toFixed(2)}%`,
+        'Corner Freq f_c (Hz)': tweezersRes.fittedCornerFreqHz.toFixed(1),
+        'Thermal RMS σ_x (nm)': tweezersRes.rmsDisplacementNm.toFixed(2),
+        'Log-PSD Residual σ': tweezersRes.residualStdLog.toFixed(3),
+      },
+    };
+  };
+
+  useEffect(() => {
+    registerSnapshot?.(buildNotebookDraft);
+  });
 
   // Render Top Canvas (V_m for HH or x(t) Brownian trace for Tweezers)
   useEffect(() => {
     const canvas = topCanvasRef.current;
     if (!canvas) return;
-    const height = 250;
+    const height = 240;
     const ctx = setupHiDpiCanvas(canvas, canvasWidth, height);
     if (!ctx) return;
 
@@ -59,7 +138,6 @@ export function BiophysicsPanel() {
       const xOf = (t: number) => pad.left + (t / tMax) * plotW;
       const yOf = (v: number) => pad.top + plotH - ((v - vMin) / (vMax - vMin)) * plotH;
 
-      // Grid
       ctx.strokeStyle = '#162033';
       ctx.lineWidth = 1;
       for (const vTick of [-80, -65, -40, 0, 40]) {
@@ -74,13 +152,11 @@ export function BiophysicsPanel() {
         ctx.fillText(`${vTick}`, pad.left - 8, y + 4);
       }
 
-      // Stimulus pulse shaded window
       const sx0 = xOf(hhParams.pulseStartMs);
       const sx1 = xOf(Math.min(tMax, hhParams.pulseStartMs + hhParams.pulseDurationMs));
       ctx.fillStyle = 'rgba(251, 191, 36, 0.09)';
       ctx.fillRect(sx0, pad.top, Math.max(2, sx1 - sx0), plotH);
 
-      // Membrane potential V_m(t)
       ctx.strokeStyle = '#38bdf8';
       ctx.lineWidth = 2.2;
       ctx.beginPath();
@@ -103,7 +179,6 @@ export function BiophysicsPanel() {
       ctx.fillText('Membrane V_m (mV)', 0, 0);
       ctx.restore();
     } else {
-      // Optical Tweezers Brownian Position x(t)
       const times = tweezersRes.timesMs;
       const xs = tweezersRes.positionsNm;
       const tMax = Math.max(0.1, times[times.length - 1] ?? 10);
@@ -127,7 +202,6 @@ export function BiophysicsPanel() {
         ctx.fillText(val.toFixed(0), pad.left - 8, y + 4);
       }
 
-      // +/- sigma_x thermal band
       const ySigHi = yOf(tweezersRes.rmsDisplacementNm);
       const ySigLo = yOf(-tweezersRes.rmsDisplacementNm);
       ctx.fillStyle = 'rgba(52, 211, 153, 0.1)';
@@ -157,15 +231,15 @@ export function BiophysicsPanel() {
     }
   }, [instrument, hhParams, hhTrace, tweezersRes, canvasWidth]);
 
-  // Render Bottom Canvas (Ionic currents/gates for HH, or Log-Log Lorentzian PSD for Tweezers)
+  // Render Bottom Canvas (HH: currents / gates / phase-plane / f-I; Tweezers: PSD / Residuals / Boltzmann)
   useEffect(() => {
     const canvas = bottomCanvasRef.current;
     if (!canvas) return;
-    const height = 250;
+    const height = 275;
     const ctx = setupHiDpiCanvas(canvas, canvasWidth, height);
     if (!ctx) return;
 
-    const pad = { top: 22, right: 24, bottom: 36, left: 58 };
+    const pad = { top: 24, right: 24, bottom: 38, left: 58 };
     const plotW = Math.max(80, canvasWidth - pad.left - pad.right);
     const plotH = Math.max(60, height - pad.top - pad.bottom);
 
@@ -174,9 +248,9 @@ export function BiophysicsPanel() {
 
     if (instrument === 'hodgkin-huxley') {
       const tMax = Math.max(10, hhParams.durationMs);
-      const xOf = (t: number) => pad.left + (t / tMax) * plotW;
+      const xOfTime = (t: number) => pad.left + (t / tMax) * plotW;
 
-      if (bottomView === 'currents') {
+      if (hhBottomView === 'currents') {
         const maxMag = Math.max(
           50,
           ...hhTrace.iNaUaCm2.map((v) => Math.abs(v)),
@@ -191,24 +265,22 @@ export function BiophysicsPanel() {
         ctx.lineTo(pad.left + plotW, yOf(0));
         ctx.stroke();
 
-        // I_Na (rose)
         ctx.strokeStyle = '#fb7185';
         ctx.lineWidth = 1.8;
         ctx.beginPath();
         for (let i = 0; i < hhTrace.timesMs.length; i++) {
-          const x = xOf(hhTrace.timesMs[i]);
+          const x = xOfTime(hhTrace.timesMs[i]);
           const y = yOf(hhTrace.iNaUaCm2[i]);
           if (i === 0) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
         }
         ctx.stroke();
 
-        // I_K (emerald)
         ctx.strokeStyle = '#34d399';
         ctx.lineWidth = 1.8;
         ctx.beginPath();
         for (let i = 0; i < hhTrace.timesMs.length; i++) {
-          const x = xOf(hhTrace.timesMs[i]);
+          const x = xOfTime(hhTrace.timesMs[i]);
           const y = yOf(hhTrace.iKUaCm2[i]);
           if (i === 0) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
@@ -221,14 +293,14 @@ export function BiophysicsPanel() {
         ctx.fillText('I_Na (inward < 0)', pad.left + 8, pad.top + 14);
         ctx.fillStyle = '#34d399';
         ctx.fillText('I_K (outward > 0)', pad.left + 150, pad.top + 14);
-      } else {
+      } else if (hhBottomView === 'gates') {
         const yOfG = (g: number) => pad.top + plotH - Math.max(0, Math.min(1, g)) * plotH;
         const drawGate = (arr: number[], color: string) => {
           ctx.strokeStyle = color;
           ctx.lineWidth = 1.8;
           ctx.beginPath();
           for (let i = 0; i < hhTrace.timesMs.length; i++) {
-            const x = xOf(hhTrace.timesMs[i]);
+            const x = xOfTime(hhTrace.timesMs[i]);
             const y = yOfG(arr[i]);
             if (i === 0) ctx.moveTo(x, y);
             else ctx.lineTo(x, y);
@@ -247,8 +319,198 @@ export function BiophysicsPanel() {
         ctx.fillText('h (Na inact)', pad.left + 98, pad.top + 14);
         ctx.fillStyle = '#34d399';
         ctx.fillText('n (K act)', pad.left + 205, pad.top + 14);
+      } else if (hhBottomView === 'phase-plane') {
+        // (V_m, n) Phase-Plane Portrait + Nullclines
+        const vMin = -90;
+        const vMax = 55;
+        const xOfV = (v: number) => pad.left + ((v - vMin) / (vMax - vMin)) * plotW;
+        const yOfN = (nVal: number) => pad.top + plotH - Math.max(0, Math.min(1, nVal)) * plotH;
+
+        ctx.strokeStyle = '#162033';
+        ctx.lineWidth = 1;
+        for (const nTick of [0, 0.25, 0.5, 0.75, 1.0]) {
+          const y = yOfN(nTick);
+          ctx.beginPath();
+          ctx.moveTo(pad.left, y);
+          ctx.lineTo(pad.left + plotW, y);
+          ctx.stroke();
+          ctx.fillStyle = '#64748b';
+          ctx.font = '10px ui-monospace, monospace';
+          ctx.textAlign = 'right';
+          ctx.fillText(nTick.toFixed(2), pad.left - 8, y + 3);
+        }
+        for (const vTick of [-80, -60, -40, -20, 0, 20, 40]) {
+          const x = xOfV(vTick);
+          ctx.beginPath();
+          ctx.moveTo(x, pad.top);
+          ctx.lineTo(x, pad.top + plotH);
+          ctx.stroke();
+          ctx.fillStyle = '#64748b';
+          ctx.textAlign = 'center';
+          ctx.fillText(`${vTick}`, x, pad.top + plotH + 16);
+        }
+
+        // n-nullcline (emerald dashed)
+        ctx.strokeStyle = '#34d399';
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        hhNullclines.forEach((pt, idx) => {
+          const x = xOfV(pt.voltageMv);
+          const y = yOfN(pt.nNullcline);
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+
+        // V-nullcline (amber dashed)
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        let startedVNull = false;
+        for (const pt of hhNullclines) {
+          if (pt.vNullcline === null) {
+            startedVNull = false;
+            continue;
+          }
+          const x = xOfV(pt.voltageMv);
+          const y = yOfN(pt.vNullcline);
+          if (!startedVNull) {
+            ctx.moveTo(x, y);
+            startedVNull = true;
+          } else {
+            ctx.lineTo(x, y);
+          }
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Phase trajectory (V_m(t), n(t))
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 2.0;
+        ctx.beginPath();
+        for (let i = 0; i < hhTrace.voltageMv.length; i++) {
+          const x = xOfV(hhTrace.voltageMv[i]);
+          const y = yOfN(hhTrace.nGate[i]);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+
+        // Start dot
+        if (hhTrace.voltageMv.length > 0) {
+          ctx.fillStyle = '#f8fafc';
+          ctx.beginPath();
+          ctx.arc(xOfV(hhTrace.voltageMv[0]), yOfN(hhTrace.nGate[0]), 4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        ctx.font = '11px ui-monospace, monospace';
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#38bdf8';
+        ctx.fillText('Trajectory (V_m, n)', pad.left + 8, pad.top + 14);
+        ctx.fillStyle = '#fbbf24';
+        ctx.fillText('V-nullcline', pad.left + 165, pad.top + 14);
+        ctx.fillStyle = '#34d399';
+        ctx.fillText('n-nullcline', pad.left + 265, pad.top + 14);
+
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '11px Inter, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('Membrane Potential V_m (mV)', pad.left + plotW / 2, height - 6);
+        ctx.save();
+        ctx.translate(15, pad.top + plotH / 2);
+        ctx.rotate(-Math.PI / 2);
+        ctx.fillText('K⁺ Activation Gate n', 0, 0);
+        ctx.restore();
+      } else {
+        // f-I Firing Rate Curve
+        const pts = hhFICurve.points;
+        const iMax = Math.max(40, ...pts.map((p) => p.currentUaCm2));
+        const fMax = Math.max(80, ...pts.map((p) => p.firingRateHz)) * 1.15;
+        const xOfI = (cur: number) => pad.left + (cur / iMax) * plotW;
+        const yOfF = (hz: number) => pad.top + plotH - (Math.max(0, hz) / fMax) * plotH;
+
+        ctx.strokeStyle = '#162033';
+        ctx.lineWidth = 1;
+        for (let k = 0; k <= 4; k++) {
+          const y = pad.top + (k / 4) * plotH;
+          ctx.beginPath();
+          ctx.moveTo(pad.left, y);
+          ctx.lineTo(pad.left + plotW, y);
+          ctx.stroke();
+          ctx.fillStyle = '#64748b';
+          ctx.font = '10px ui-monospace, monospace';
+          ctx.textAlign = 'right';
+          ctx.fillText((((4 - k) / 4) * fMax).toFixed(0), pad.left - 8, y + 3);
+        }
+        for (let c = 0; c <= iMax; c += 5) {
+          const x = xOfI(c);
+          ctx.beginPath();
+          ctx.moveTo(x, pad.top);
+          ctx.lineTo(x, pad.top + plotH);
+          ctx.stroke();
+          ctx.fillStyle = '#64748b';
+          ctx.textAlign = 'center';
+          ctx.fillText(`${c}`, x, pad.top + plotH + 16);
+        }
+
+        // Rheobase vertical marker
+        if (hhFICurve.rheobaseUaCm2 !== null) {
+          const rx = xOfI(hhFICurve.rheobaseUaCm2);
+          ctx.strokeStyle = '#fb7185';
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(rx, pad.top);
+          ctx.lineTo(rx, pad.top + plotH);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = '#fb7185';
+          ctx.font = '10px ui-monospace, monospace';
+          ctx.textAlign = 'left';
+          ctx.fillText(`Rheobase ~${hhFICurve.rheobaseUaCm2} μA/cm²`, rx + 5, pad.top + 14);
+        }
+
+        // f-I curve
+        ctx.strokeStyle = '#34d399';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        pts.forEach((pt, idx) => {
+          const x = xOfI(pt.currentUaCm2);
+          const y = yOfF(pt.firingRateHz);
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+
+        for (const pt of pts) {
+          ctx.fillStyle = pt.firingRateHz > 0 ? '#34d399' : '#64748b';
+          ctx.beginPath();
+          ctx.arc(xOfI(pt.currentUaCm2), yOfF(pt.firingRateHz), 3.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Active current marker
+        const curX = xOfI(hhParams.stimCurrentUaCm2);
+        ctx.strokeStyle = '#fbbf24';
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(curX, pad.top);
+        ctx.lineTo(curX, pad.top + plotH);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '11px Inter, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('Stimulus Current I_stim (μA/cm²)', pad.left + plotW / 2, height - 6);
+        ctx.save();
+        ctx.translate(15, pad.top + plotH / 2);
+        ctx.rotate(-Math.PI / 2);
+        ctx.fillText('Firing Rate f (Hz)', 0, 0);
+        ctx.restore();
       }
-    } else {
+    } else if (twBottomView === 'psd') {
       // Log-Log FFT Power Spectral Density + Lorentzian fit
       const psd = tweezersRes.psd;
       if (psd.length > 2) {
@@ -270,7 +532,6 @@ export function BiophysicsPanel() {
           plotH -
           ((Math.log10(Math.max(pMin, s)) - logPMin) / (logPMax - logPMin)) * plotH;
 
-        // Log grid decades
         ctx.strokeStyle = '#162033';
         ctx.lineWidth = 1;
         for (let d = Math.ceil(logFMin); d <= Math.floor(logFMax); d++) {
@@ -285,7 +546,6 @@ export function BiophysicsPanel() {
           ctx.fillText(`10^${d}`, x, pad.top + plotH + 15);
         }
 
-        // Empirical FFT PSD
         ctx.strokeStyle = 'rgba(56, 189, 248, 0.72)';
         ctx.lineWidth = 1.2;
         ctx.beginPath();
@@ -297,7 +557,6 @@ export function BiophysicsPanel() {
         }
         ctx.stroke();
 
-        // Fitted Lorentzian curve
         ctx.strokeStyle = '#fbbf24';
         ctx.lineWidth = 2.2;
         ctx.beginPath();
@@ -309,7 +568,6 @@ export function BiophysicsPanel() {
         }
         ctx.stroke();
 
-        // Corner frequency f_c vertical marker
         const fcX = xOf(tweezersRes.fittedCornerFreqHz);
         ctx.strokeStyle = '#34d399';
         ctx.setLineDash([4, 4]);
@@ -339,8 +597,132 @@ export function BiophysicsPanel() {
       ctx.rotate(-Math.PI / 2);
       ctx.fillText('PSD S_x(f) (nm²/Hz)', 0, 0);
       ctx.restore();
+    } else if (twBottomView === 'residuals') {
+      // Log-PSD Residuals ln(S_obs / S_fit) vs log10(f)
+      const psd = tweezersRes.psd;
+      if (psd.length > 2) {
+        const fMin = Math.max(1, psd[0].freqHz);
+        const fMax = psd[psd.length - 1].freqHz;
+        const logFMin = Math.log10(fMin);
+        const logFMax = Math.log10(fMax);
+        const rLim = Math.max(0.6, tweezersRes.expectedResidualStdLog * 4);
+        const xOf = (f: number) =>
+          pad.left + ((Math.log10(Math.max(fMin, f)) - logFMin) / (logFMax - logFMin)) * plotW;
+        const yOf = (r: number) =>
+          pad.top + plotH * 0.5 - (Math.max(-rLim, Math.min(rLim, r)) / rLim) * (plotH * 0.5);
+
+        const twoSig = 2 * tweezersRes.expectedResidualStdLog;
+        ctx.fillStyle = 'rgba(52, 211, 153, 0.09)';
+        ctx.fillRect(pad.left, yOf(twoSig), plotW, yOf(-twoSig) - yOf(twoSig));
+
+        ctx.strokeStyle = '#334155';
+        ctx.beginPath();
+        ctx.moveTo(pad.left, yOf(0));
+        ctx.lineTo(pad.left + plotW, yOf(0));
+        ctx.stroke();
+
+        for (let d = Math.ceil(logFMin); d <= Math.floor(logFMax); d++) {
+          const x = xOf(Math.pow(10, d));
+          ctx.strokeStyle = '#162033';
+          ctx.beginPath();
+          ctx.moveTo(x, pad.top);
+          ctx.lineTo(x, pad.top + plotH);
+          ctx.stroke();
+          ctx.fillStyle = '#64748b';
+          ctx.font = '10px ui-monospace, monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(`10^${d}`, x, pad.top + plotH + 15);
+        }
+
+        for (const pt of psd) {
+          const res = pt.logResidual ?? 0;
+          ctx.fillStyle = Math.abs(res) > twoSig ? '#fb7185' : '#38bdf8';
+          ctx.beginPath();
+          ctx.arc(xOf(pt.freqHz), yOf(res), 2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        ctx.fillStyle = '#34d399';
+        ctx.font = '11px ui-monospace, monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(
+          `Mean = ${tweezersRes.residualMeanLog.toFixed(3)} | σ_emp = ${tweezersRes.residualStdLog.toFixed(3)} (Welch theory: ${tweezersRes.expectedResidualStdLog.toFixed(3)})`,
+          pad.left + 8,
+          pad.top + 12
+        );
+      }
+
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '11px Inter, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('Frequency f (Hz, log scale) — Log-PSD Residuals ln(S_obs / S_fit)', pad.left + plotW / 2, height - 6);
+    } else {
+      // Boltzmann Equilibrium Distribution P(x) vs Histogram
+      const hist = tweezersRes.positionHistogram;
+      if (hist.length > 2) {
+        const minX = hist[0].binCenterNm;
+        const maxX = hist[hist.length - 1].binCenterNm;
+        const maxD = Math.max(
+          1e-4,
+          ...hist.map((h) => Math.max(h.empiricalDensity, h.boltzmannTheoryDensity))
+        ) * 1.15;
+        const xOf = (xVal: number) => pad.left + ((xVal - minX) / (maxX - minX)) * plotW;
+        const yOf = (d: number) => pad.top + plotH - (Math.max(0, d) / maxD) * plotH;
+
+        const barW = plotW / hist.length;
+        hist.forEach((h, idx) => {
+          const bx = pad.left + idx * barW + 1;
+          const by = yOf(h.empiricalDensity);
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.28)';
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.65)';
+          ctx.fillRect(bx, by, Math.max(2, barW - 2), pad.top + plotH - by);
+          ctx.strokeRect(bx, by, Math.max(2, barW - 2), pad.top + plotH - by);
+        });
+
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        hist.forEach((h, idx) => {
+          const x = xOf(h.binCenterNm);
+          const y = yOf(h.boltzmannTheoryDensity);
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+
+        ctx.fillStyle = '#fbbf24';
+        ctx.font = '11px ui-monospace, monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(
+          `Boltzmann P(x) ∝ exp(-κx² / 2k_BT) | κ_eq=${tweezersRes.equipartitionStiffnessPnUm.toFixed(1)} vs κ_PSD=${tweezersRes.calibratedStiffnessPnUm.toFixed(1)} pN/μm`,
+          pad.left + 8,
+          pad.top + 12
+        );
+      }
+
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '11px Inter, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('Bead Displacement x (nm)', pad.left + plotW / 2, height - 6);
     }
-  }, [instrument, hhParams, hhTrace, bottomView, tweezersRes, canvasWidth]);
+  }, [
+    instrument,
+    hhParams,
+    hhTrace,
+    hhBottomView,
+    hhNullclines,
+    hhFICurve,
+    tweezersRes,
+    twBottomView,
+    canvasWidth,
+  ]);
+
+  const handleSaveNotebook = () => {
+    if (!onSaveRun) return;
+    onSaveRun(buildNotebookDraft());
+    setSavedNotice('Saved to Lab Notebook');
+    window.setTimeout(() => setSavedNotice(''), 2000);
+  };
 
   return (
     <div className="module-grid">
@@ -476,6 +858,12 @@ export function BiophysicsPanel() {
             <hr className="divider" />
 
             <div className="btn-row">
+              {onSaveRun && (
+                <button type="button" className="btn btn-sm btn-emerald" onClick={handleSaveNotebook}>
+                  <BookmarkPlus size={13} />
+                  Save Run
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-sm"
@@ -484,7 +872,7 @@ export function BiophysicsPanel() {
                 }
               >
                 <Download size={13} />
-                Export CSV
+                CSV
               </button>
               <button
                 type="button"
@@ -588,6 +976,12 @@ export function BiophysicsPanel() {
             <hr className="divider" />
 
             <div className="btn-row">
+              {onSaveRun && (
+                <button type="button" className="btn btn-sm btn-emerald" onClick={handleSaveNotebook}>
+                  <BookmarkPlus size={13} />
+                  Save Run
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-sm"
@@ -596,7 +990,7 @@ export function BiophysicsPanel() {
                 }
               >
                 <Download size={13} />
-                Export PSD CSV
+                PSD CSV
               </button>
               <button
                 type="button"
@@ -610,6 +1004,9 @@ export function BiophysicsPanel() {
                         fittedCornerFreqHz: tweezersRes.fittedCornerFreqHz,
                         calibratedStiffnessPnUm: tweezersRes.calibratedStiffnessPnUm,
                         equipartitionStiffnessPnUm: tweezersRes.equipartitionStiffnessPnUm,
+                        stiffnessDiscrepancyPct: tweezersRes.stiffnessDiscrepancyPct,
+                        residualMeanLog: tweezersRes.residualMeanLog,
+                        residualStdLog: tweezersRes.residualStdLog,
                       },
                       null,
                       2
@@ -623,6 +1020,11 @@ export function BiophysicsPanel() {
               </button>
             </div>
           </>
+        )}
+        {savedNotice && (
+          <p className="panel-subtitle" style={{ color: '#34d399' }}>
+            {savedNotice}
+          </p>
         )}
       </div>
 
@@ -662,29 +1064,43 @@ export function BiophysicsPanel() {
 
             <div className="canvas-box">
               <div className="panel-header">
-                <h3 className="panel-title">Membrane Potential V_m(t) &amp; Ionic Dynamics</h3>
+                <h3 className="panel-title">Membrane Potential V_m(t), Phase Plane &amp; f–I</h3>
                 <div className="btn-row">
                   <div className="segmented">
                     <button
                       type="button"
-                      className={bottomView === 'currents' ? 'active' : ''}
-                      onClick={() => setBottomView('currents')}
+                      className={hhBottomView === 'currents' ? 'active' : ''}
+                      onClick={() => setHhBottomView('currents')}
                     >
                       I_Na / I_K
                     </button>
                     <button
                       type="button"
-                      className={bottomView === 'gates' ? 'active' : ''}
-                      onClick={() => setBottomView('gates')}
+                      className={hhBottomView === 'gates' ? 'active' : ''}
+                      onClick={() => setHhBottomView('gates')}
                     >
-                      Gates (m,h,n)
+                      Gates
+                    </button>
+                    <button
+                      type="button"
+                      className={hhBottomView === 'phase-plane' ? 'active' : ''}
+                      onClick={() => setHhBottomView('phase-plane')}
+                    >
+                      Phase (V_m, n)
+                    </button>
+                    <button
+                      type="button"
+                      className={hhBottomView === 'fi-curve' ? 'active' : ''}
+                      onClick={() => setHhBottomView('fi-curve')}
+                    >
+                      f–I Curve
                     </button>
                   </div>
                   <button
                     type="button"
                     className="btn btn-sm"
                     onClick={() =>
-                      exportCanvasPng(topCanvasRef.current, 'hodgkin_huxley_voltage.png')
+                      exportCanvasPng(bottomCanvasRef.current, `hh_${hhBottomView}.png`)
                     }
                   >
                     <ImageIcon size={13} />
@@ -693,10 +1109,10 @@ export function BiophysicsPanel() {
                 </div>
               </div>
               <div className="canvas-wrapper">
-                <canvas ref={topCanvasRef} style={{ height: '250px' }} />
+                <canvas ref={topCanvasRef} style={{ height: '240px' }} />
               </div>
               <div className="canvas-wrapper" style={{ marginTop: '0.65rem' }}>
-                <canvas ref={bottomCanvasRef} style={{ height: '250px' }} />
+                <canvas ref={bottomCanvasRef} style={{ height: '275px' }} />
               </div>
             </div>
           </>
@@ -704,28 +1120,34 @@ export function BiophysicsPanel() {
           <>
             <div className="kpi-grid">
               <div className="kpi-card">
-                <div className="kpi-label">Calibrated Stiffness κ</div>
+                <div className="kpi-label">PSD Calibrated κ</div>
                 <div className="kpi-value" style={{ color: '#fbbf24' }}>
                   {tweezersRes.calibratedStiffnessPnUm.toFixed(1)} pN/μm
                 </div>
+                <div className="kpi-sub">f_c = {tweezersRes.fittedCornerFreqHz.toFixed(1)} Hz (Th: {tweezersRes.trueCornerFreqHz.toFixed(1)})</div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">Equipartition Cross-Check</div>
+                <div className="kpi-value" style={{ color: '#34d399' }}>
+                  {tweezersRes.equipartitionStiffnessPnUm.toFixed(1)} pN/μm
+                </div>
                 <div className="kpi-sub">
-                  Equipartition: {tweezersRes.equipartitionStiffnessPnUm.toFixed(1)} pN/μm
+                  Δ = {tweezersRes.stiffnessDiscrepancyPct >= 0 ? '+' : ''}
+                  {tweezersRes.stiffnessDiscrepancyPct.toFixed(1)}% ({tweezersRes.equipartitionAgreement})
                 </div>
               </div>
               <div className="kpi-card">
-                <div className="kpi-label">Corner Frequency f_c</div>
-                <div className="kpi-value" style={{ color: '#34d399' }}>
-                  {tweezersRes.fittedCornerFreqHz.toFixed(1)} Hz
+                <div className="kpi-label">Log-PSD Residual Diagnostics</div>
+                <div className="kpi-value" style={{ color: '#38bdf8' }}>
+                  σ = {tweezersRes.residualStdLog.toFixed(3)}
                 </div>
                 <div className="kpi-sub">
-                  Theory: {tweezersRes.trueCornerFreqHz.toFixed(1)} Hz
+                  Mean: {tweezersRes.residualMeanLog.toFixed(3)} | Welch: {tweezersRes.expectedResidualStdLog.toFixed(3)}
                 </div>
               </div>
               <div className="kpi-card">
                 <div className="kpi-label">Thermal RMS σ_x</div>
-                <div className="kpi-value" style={{ color: '#38bdf8' }}>
-                  {tweezersRes.rmsDisplacementNm.toFixed(2)} nm
-                </div>
+                <div className="kpi-value">{tweezersRes.rmsDisplacementNm.toFixed(2)} nm</div>
                 <div className="kpi-sub">
                   γ = {(tweezersRes.gammaNsM * 1e9).toFixed(2)} nN·s/m
                 </div>
@@ -735,24 +1157,49 @@ export function BiophysicsPanel() {
             <div className="canvas-box">
               <div className="panel-header">
                 <h3 className="panel-title">
-                  Langevin Trajectory &amp; Lorentzian FFT Power Spectral Density
+                  Langevin Trajectory, Lorentzian PSD &amp; Diagnostics
                 </h3>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() =>
-                    exportCanvasPng(bottomCanvasRef.current, 'tweezers_lorentzian_psd.png')
-                  }
-                >
-                  <ImageIcon size={13} />
-                  PSD PNG
-                </button>
+                <div className="btn-row">
+                  <div className="segmented">
+                    <button
+                      type="button"
+                      className={twBottomView === 'psd' ? 'active' : ''}
+                      onClick={() => setTwBottomView('psd')}
+                    >
+                      Lorentzian PSD
+                    </button>
+                    <button
+                      type="button"
+                      className={twBottomView === 'residuals' ? 'active' : ''}
+                      onClick={() => setTwBottomView('residuals')}
+                    >
+                      PSD Residuals
+                    </button>
+                    <button
+                      type="button"
+                      className={twBottomView === 'boltzmann' ? 'active' : ''}
+                      onClick={() => setTwBottomView('boltzmann')}
+                    >
+                      Boltzmann P(x)
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() =>
+                      exportCanvasPng(bottomCanvasRef.current, `tweezers_${twBottomView}.png`)
+                    }
+                  >
+                    <ImageIcon size={13} />
+                    PNG
+                  </button>
+                </div>
               </div>
               <div className="canvas-wrapper">
-                <canvas ref={topCanvasRef} style={{ height: '250px' }} />
+                <canvas ref={topCanvasRef} style={{ height: '240px' }} />
               </div>
               <div className="canvas-wrapper" style={{ marginTop: '0.65rem' }}>
-                <canvas ref={bottomCanvasRef} style={{ height: '250px' }} />
+                <canvas ref={bottomCanvasRef} style={{ height: '275px' }} />
               </div>
             </div>
           </>

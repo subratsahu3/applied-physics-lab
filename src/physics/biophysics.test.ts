@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  computeHodgkinHuxleyFICurve,
+  computeHodgkinHuxleyNullclines,
   DEFAULT_HH_PARAMS,
   DEFAULT_TWEEZERS_PARAMS,
   simulateHodgkinHuxley,
@@ -71,5 +73,37 @@ describe('biophysics instrumentation solvers', () => {
     expect(lowKappa.calibratedStiffnessPnUm).toBeLessThan(38);
     expect(highKappa.equipartitionStiffnessPnUm).toBeGreaterThan(90);
     expect(highKappa.equipartitionStiffnessPnUm).toBeLessThan(155);
+
+    // Equipartition cross-check and log-PSD residual diagnostics
+    expect(Math.abs(lowKappa.stiffnessDiscrepancyPct)).toBeLessThan(20);
+    expect(Math.abs(lowKappa.residualMeanLog)).toBeLessThan(0.25);
+    expect(lowKappa.residualStdLog).toBeGreaterThan(0.05);
+    expect(lowKappa.residualStdLog).toBeLessThan(0.45);
+    expect(lowKappa.positionHistogram.length).toBe(24);
+  });
+
+  it('Hodgkin-Huxley f-I curve increases monotonically above rheobase and computes bounded nullclines', () => {
+    const fi = computeHodgkinHuxleyFICurve(DEFAULT_HH_PARAMS, [0, 2, 4, 6, 8, 12, 18, 25, 35]);
+    expect(fi.rheobaseUaCm2).not.toBeNull();
+    expect(fi.rheobaseUaCm2!).toBeGreaterThanOrEqual(5);
+    expect(fi.rheobaseUaCm2!).toBeLessThanOrEqual(10);
+
+    const active = fi.points.filter((p) => p.currentUaCm2 >= fi.rheobaseUaCm2!);
+    expect(active.length).toBeGreaterThanOrEqual(4);
+    for (let i = 1; i < active.length; i++) {
+      expect(active[i].firingRateHz).toBeGreaterThanOrEqual(active[i - 1].firingRateHz);
+    }
+    expect(active[active.length - 1].firingRateHz).toBeGreaterThan(active[0].firingRateHz);
+
+    const nullclines = computeHodgkinHuxleyNullclines(DEFAULT_HH_PARAMS);
+    expect(nullclines.length).toBeGreaterThan(50);
+    for (const pt of nullclines) {
+      expect(pt.nNullcline).toBeGreaterThanOrEqual(0);
+      expect(pt.nNullcline).toBeLessThanOrEqual(1);
+      if (pt.vNullcline !== null) {
+        expect(pt.vNullcline).toBeGreaterThanOrEqual(0);
+        expect(pt.vNullcline).toBeLessThanOrEqual(1);
+      }
+    }
   });
 });

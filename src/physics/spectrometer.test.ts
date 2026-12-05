@@ -6,9 +6,15 @@ import {
   exportSpectrumCsv,
   extractStripFromRgba,
   fitCalibrationPolynomial,
+  fitPlanckTemperature,
   generateSyntheticSpectrum,
   importSpectrumCsv,
+  matchPeakToReferenceLines,
+  planckSpectralRadianceNormalized,
   processSpectrum,
+  wavelengthToRgb,
+  wavelengthToRgbComponents,
+  WIEN_DISPLACEMENT_NM_K,
 } from './spectrometer';
 
 describe('spectrometer physics engine', () => {
@@ -99,5 +105,53 @@ describe('spectrometer physics engine', () => {
     expect(strip.length).toBe(4);
     expect(strip[0]).toBeCloseTo(0, 3);
     expect(strip[3]).toBeCloseTo(1, 3);
+  });
+
+  it('clamps wavelength-to-RGB at 380-750 nm boundaries and guards NaN/Inf', () => {
+    expect(wavelengthToRgbComponents(379.5)).toEqual({ r: 0, g: 0, b: 0 });
+    expect(wavelengthToRgbComponents(750.5)).toEqual({ r: 0, g: 0, b: 0 });
+    expect(wavelengthToRgbComponents(Number.NaN)).toEqual({ r: 0, g: 0, b: 0 });
+    expect(wavelengthToRgbComponents(Number.POSITIVE_INFINITY)).toEqual({ r: 0, g: 0, b: 0 });
+    expect(wavelengthToRgb(200)).toBe('rgb(0, 0, 0)');
+
+    for (const nm of [380, 440, 490, 546, 589, 656, 750]) {
+      const c = wavelengthToRgbComponents(nm);
+      expect(c.r).toBeGreaterThanOrEqual(0);
+      expect(c.r).toBeLessThanOrEqual(255);
+      expect(c.g).toBeGreaterThanOrEqual(0);
+      expect(c.g).toBeLessThanOrEqual(255);
+      expect(c.b).toBeGreaterThanOrEqual(0);
+      expect(c.b).toBeLessThanOrEqual(255);
+      expect(c.r + c.g + c.b).toBeGreaterThan(0);
+    }
+  });
+
+  it('obeys Wien displacement law for Planck blackbody peak and recovers continuum T_eff', () => {
+    const T = 5778;
+    const expectedPeakNm = WIEN_DISPLACEMENT_NM_K / T; // ~501.5 nm
+    expect(planckSpectralRadianceNormalized(expectedPeakNm, T)).toBeCloseTo(1.0, 5);
+    expect(planckSpectralRadianceNormalized(expectedPeakNm - 80, T)).toBeLessThan(1.0);
+    expect(planckSpectralRadianceNormalized(expectedPeakNm + 80, T)).toBeLessThan(1.0);
+
+    // Recover Tungsten filament ~2900 K and Solar ~5778 K
+    const tungsten = generateSyntheticSpectrum('tungsten', { noiseLevel: 0.004, seed: 42 });
+    const tungstenFit = fitPlanckTemperature(tungsten.trueWavelengths, tungsten.intensities);
+    expect(tungstenFit.valid).toBe(true);
+    expect(Math.abs(tungstenFit.temperatureK - 2900)).toBeLessThan(80);
+
+    const solar = generateSyntheticSpectrum('solar', { noiseLevel: 0.003, seed: 42 });
+    const solarFit = fitPlanckTemperature(solar.trueWavelengths, solar.intensities);
+    expect(solarFit.valid).toBe(true);
+    expect(Math.abs(solarFit.temperatureK - 5778)).toBeLessThan(250);
+  });
+
+  it('matches observed peaks against reference element lines (H, He, Hg, Ne, Na, Ar)', () => {
+    const hgMatch = matchPeakToReferenceLines(546.1, ['H', 'He', 'Hg', 'Ne', 'Na', 'Ar']);
+    expect(hgMatch).not.toBeNull();
+    expect(hgMatch!.element).toBe('Hg');
+    expect(Math.abs(hgMatch!.deltaNm)).toBeLessThan(0.1);
+
+    const hAlpha = matchPeakToReferenceLines(656.25, ['H', 'Ne']);
+    expect(hAlpha?.element).toBe('H');
   });
 });

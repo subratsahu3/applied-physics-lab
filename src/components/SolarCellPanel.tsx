@@ -1,10 +1,21 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
-import { Download, Image as ImageIcon, RotateCcw, Sun, Upload } from 'lucide-react';
 import {
+  BookmarkPlus,
+  Download,
+  Image as ImageIcon,
+  RotateCcw,
+  Sun,
+  Upload,
+} from 'lucide-react';
+import {
+  compareSolarMaterials,
+  computeShockleyQueisserCurve,
+  computeShockleyQueisserLimit,
   DEFAULT_SOLAR_PARAMS,
   exportSolarCsv,
   extractSolarKpisFromSweep,
   importSolarCsv,
+  simulateIrradianceFamily,
   simulateSolarCell,
   SOLAR_PRESETS,
   type IvPoint,
@@ -17,14 +28,27 @@ import {
   setupHiDpiCanvas,
   useElementWidth,
 } from '../utils/ioUtils';
+import type { LabNotebookDraft } from '../utils/notebook';
 
-export function SolarCellPanel() {
+type SolarOverlayMode = 'single' | 'irradiance' | 'materials';
+type OverlayCurveKind = 'iv' | 'pv';
+
+interface SolarCellPanelProps {
+  onSaveRun?: (draft: LabNotebookDraft) => void;
+  registerSnapshot?: (getter: () => LabNotebookDraft) => void;
+}
+
+export function SolarCellPanel({ onSaveRun, registerSnapshot }: SolarCellPanelProps) {
   const [params, setParams] = useState<SolarCellParams>(DEFAULT_SOLAR_PARAMS);
   const [importedSweep, setImportedSweep] = useState<IvPoint[] | null>(null);
   const [importMsg, setImportMsg] = useState<string>('');
+  const [overlayMode, setOverlayMode] = useState<SolarOverlayMode>('single');
+  const [overlayCurveKind, setOverlayCurveKind] = useState<OverlayCurveKind>('iv');
+  const [savedNotice, setSavedNotice] = useState<string>('');
 
   const plotContainerRef = useRef<HTMLDivElement>(null);
   const ivCanvasRef = useRef<HTMLCanvasElement>(null);
+  const sqCanvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const canvasWidth = useElementWidth(plotContainerRef, 760);
 
@@ -42,16 +66,74 @@ export function SolarCellPanel() {
     return { points: simulation.points, kpis: simulation.kpis, isImported: false };
   }, [importedSweep, simulation, params.irradianceWm2, params.areaCm2]);
 
+  const irradianceFamily = useMemo(
+    () =>
+      overlayMode === 'irradiance'
+        ? simulateIrradianceFamily(params, [200, 400, 600, 800, 1000], 140)
+        : [],
+    [overlayMode, params]
+  );
+
+  const materialComparison = useMemo(
+    () => (overlayMode === 'materials' ? compareSolarMaterials(params, 140) : []),
+    [overlayMode, params]
+  );
+
+  const preset = SOLAR_PRESETS[params.material];
+  const cellTempK = params.temperatureC + 273.15;
+  const sqLimit = useMemo(
+    () =>
+      computeShockleyQueisserLimit(
+        preset.bandgapEv,
+        cellTempK,
+        activeData.kpis.efficiencyPct
+      ),
+    [preset.bandgapEv, cellTempK, activeData.kpis.efficiencyPct]
+  );
+  const sqCurve = useMemo(
+    () => computeShockleyQueisserCurve(0.4, 3.0, 65, cellTempK),
+    [cellTempK]
+  );
+
+  const buildNotebookDraft = (): LabNotebookDraft => ({
+    module: 'solar',
+    title: `${preset.name} (${params.irradianceWm2} W/m², ${params.temperatureC}°C)`,
+    summary: `η = ${activeData.kpis.efficiencyPct.toFixed(2)}% (${sqLimit.measuredToSqPct.toFixed(1)}% of SQ limit ${sqLimit.sqEfficiencyPct.toFixed(1)}%), FF = ${(activeData.kpis.fillFactor * 100).toFixed(1)}%`,
+    parameters: {
+      material: preset.name,
+      bandgapEv: preset.bandgapEv,
+      irradianceWm2: params.irradianceWm2,
+      temperatureC: params.temperatureC,
+      rsOhm: params.rsOhm,
+      rshOhm: params.rshOhm,
+      idealityFactor: params.idealityFactor,
+      areaCm2: params.areaCm2,
+    },
+    metrics: {
+      'Efficiency (%)': activeData.kpis.efficiencyPct.toFixed(2),
+      'SQ Limit (%)': sqLimit.sqEfficiencyPct.toFixed(2),
+      'SQ Fraction (%)': `${sqLimit.measuredToSqPct.toFixed(1)}%`,
+      'Fill Factor (%)': (activeData.kpis.fillFactor * 100).toFixed(2),
+      'V_oc (V)': activeData.kpis.vocV.toFixed(4),
+      'I_sc (A)': activeData.kpis.iscA.toFixed(3),
+      'P_max (W)': activeData.kpis.pMaxW.toFixed(3),
+    },
+  });
+
+  useEffect(() => {
+    registerSnapshot?.(buildNotebookDraft);
+  });
+
   const handleMaterialChange = (matId: SolarMaterialId) => {
-    const preset = SOLAR_PRESETS[matId];
+    const nextPreset = SOLAR_PRESETS[matId];
     setImportedSweep(null);
     setImportMsg('');
     setParams((p) => ({
       ...p,
       material: matId,
-      idealityFactor: preset.defaultIdeality,
-      rsOhm: preset.defaultRsOhm,
-      rshOhm: preset.defaultRshOhm,
+      idealityFactor: nextPreset.defaultIdeality,
+      rsOhm: nextPreset.defaultRsOhm,
+      rshOhm: nextPreset.defaultRshOhm,
     }));
   };
 
@@ -64,6 +146,7 @@ export function SolarCellPanel() {
       if (pts.length < 5) {
         setImportMsg('CSV must have at least 5 valid (V, I) pairs.');
       } else {
+        setOverlayMode('single');
         setImportedSweep(pts);
         setImportMsg(`Loaded ${pts.length} (V, I) points from ${file.name}`);
       }
@@ -74,11 +157,11 @@ export function SolarCellPanel() {
     }
   };
 
-  // Draw dual I-V and P-V Canvas
+  // Draw Main I-V / P-V Canvas (Single Sweep OR Multi-Sweep Overlay)
   useEffect(() => {
     const canvas = ivCanvasRef.current;
     if (!canvas) return;
-    const height = 390;
+    const height = 370;
     const ctx = setupHiDpiCanvas(canvas, canvasWidth, height);
     if (!ctx) return;
 
@@ -89,148 +172,362 @@ export function SolarCellPanel() {
     ctx.fillStyle = '#060a12';
     ctx.fillRect(0, 0, canvasWidth, height);
 
-    const pts = activeData.points;
-    const kpis = activeData.kpis;
-    const vMin = Math.min(0, ...pts.map((p) => p.voltageV));
-    const vMax = Math.max(0.5, kpis.vocV * 1.12, ...pts.map((p) => p.voltageV));
-    const iMax = Math.max(0.2, kpis.iscA * 1.18, ...pts.map((p) => p.currentA));
-    const pMaxAxis = Math.max(0.1, kpis.pMaxW * 1.25, ...pts.map((p) => p.powerW));
+    if (overlayMode === 'single') {
+      const pts = activeData.points;
+      const kpis = activeData.kpis;
+      const vMin = Math.min(0, ...pts.map((p) => p.voltageV));
+      const vMax = Math.max(0.5, kpis.vocV * 1.12, ...pts.map((p) => p.voltageV));
+      const iMax = Math.max(0.2, kpis.iscA * 1.18, ...pts.map((p) => p.currentA));
+      const pMaxAxis = Math.max(0.1, kpis.pMaxW * 1.25, ...pts.map((p) => p.powerW));
 
-    const xOf = (v: number) => pad.left + ((v - vMin) / (vMax - vMin)) * plotW;
-    const yOfI = (i: number) => pad.top + plotH - (Math.max(0, i) / iMax) * plotH;
-    const yOfP = (p: number) => pad.top + plotH - (Math.max(0, p) / pMaxAxis) * plotH;
+      const xOf = (v: number) => pad.left + ((v - vMin) / (vMax - vMin)) * plotW;
+      const yOfI = (i: number) => pad.top + plotH - (Math.max(0, i) / iMax) * plotH;
+      const yOfP = (p: number) => pad.top + plotH - (Math.max(0, p) / pMaxAxis) * plotH;
 
-    // Grid
+      ctx.strokeStyle = '#162033';
+      ctx.lineWidth = 1;
+      for (let k = 0; k <= 5; k++) {
+        const y = pad.top + (k / 5) * plotH;
+        ctx.beginPath();
+        ctx.moveTo(pad.left, y);
+        ctx.lineTo(pad.left + plotW, y);
+        ctx.stroke();
+
+        ctx.fillStyle = '#38bdf8';
+        ctx.font = '11px ui-monospace, monospace';
+        ctx.textAlign = 'right';
+        ctx.fillText((((5 - k) / 5) * iMax).toFixed(2), pad.left - 8, y + 4);
+
+        ctx.fillStyle = '#fbbf24';
+        ctx.textAlign = 'left';
+        ctx.fillText((((5 - k) / 5) * pMaxAxis).toFixed(2), pad.left + plotW + 8, y + 4);
+      }
+
+      for (let k = 0; k <= 6; k++) {
+        const v = vMin + (k / 6) * (vMax - vMin);
+        const x = xOf(v);
+        ctx.strokeStyle = '#162033';
+        ctx.beginPath();
+        ctx.moveTo(x, pad.top);
+        ctx.lineTo(x, pad.top + plotH);
+        ctx.stroke();
+        ctx.fillStyle = '#64748b';
+        ctx.textAlign = 'center';
+        ctx.fillText(v.toFixed(2), x, pad.top + plotH + 17);
+      }
+
+      if (kpis.vmppV > 0 && kpis.imppA > 0) {
+        const rx0 = xOf(0);
+        const ryTop = yOfI(kpis.imppA);
+        const rw = xOf(kpis.vmppV) - rx0;
+        const rh = yOfI(0) - ryTop;
+        ctx.fillStyle = 'rgba(52, 211, 153, 0.08)';
+        ctx.strokeStyle = 'rgba(52, 211, 153, 0.45)';
+        ctx.setLineDash([4, 4]);
+        ctx.fillRect(rx0, ryTop, rw, rh);
+        ctx.strokeRect(rx0, ryTop, rw, rh);
+        ctx.setLineDash([]);
+      }
+
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      let startedI = false;
+      for (const pt of pts) {
+        if (pt.currentA < -0.1 * iMax) continue;
+        const x = xOf(pt.voltageV);
+        const y = yOfI(pt.currentA);
+        if (!startedI) {
+          ctx.moveTo(x, y);
+          startedI = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.stroke();
+
+      ctx.strokeStyle = '#fbbf24';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      let startedP = false;
+      for (const pt of pts) {
+        if (pt.voltageV < 0 || pt.powerW < -0.05 * pMaxAxis) continue;
+        const x = xOf(pt.voltageV);
+        const y = yOfP(pt.powerW);
+        if (!startedP) {
+          ctx.moveTo(x, y);
+          startedP = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.stroke();
+
+      if (kpis.pMaxW > 0) {
+        const mx = xOf(kpis.vmppV);
+        const myI = yOfI(kpis.imppA);
+        const myP = yOfP(kpis.pMaxW);
+
+        ctx.fillStyle = '#34d399';
+        ctx.beginPath();
+        ctx.arc(mx, myI, 5, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#fbbf24';
+        ctx.beginPath();
+        ctx.arc(mx, myP, 5, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = '11px ui-monospace, monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(
+          `MPP (${kpis.vmppV.toFixed(3)} V, ${kpis.pMaxW.toFixed(2)} W)`,
+          Math.min(pad.left + plotW - 190, mx + 8),
+          Math.max(pad.top + 14, myP - 8)
+        );
+      }
+
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '11px Inter, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('Cell Voltage V (V)', pad.left + plotW / 2, height - 8);
+
+      ctx.save();
+      ctx.translate(16, pad.top + plotH / 2);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillText('Current I (A)', 0, 0);
+      ctx.restore();
+
+      ctx.save();
+      ctx.translate(canvasWidth - 14, pad.top + plotH / 2);
+      ctx.rotate(Math.PI / 2);
+      ctx.fillStyle = '#fbbf24';
+      ctx.fillText('Power P (W)', 0, 0);
+      ctx.restore();
+    } else {
+      // Multi-sweep overlay (Irradiance Family or Material Comparison)
+      const series =
+        overlayMode === 'irradiance'
+          ? irradianceFamily.map((item) => ({
+              label: `${item.irradianceWm2} W/m² (η=${item.simulation.kpis.efficiencyPct.toFixed(1)}%)`,
+              color: item.color,
+              points: item.simulation.points,
+              kpis: item.simulation.kpis,
+            }))
+          : materialComparison.map((item) => ({
+              label: `${item.preset.name} (η=${item.simulation.kpis.efficiencyPct.toFixed(1)}%)`,
+              color: item.color,
+              points: item.simulation.points,
+              kpis: item.simulation.kpis,
+            }));
+
+      const allPts = series.flatMap((s) => s.points);
+      const vMin = 0;
+      const vMax = Math.max(0.8, ...series.map((s) => s.kpis.vocV * 1.08));
+      const yMax =
+        overlayCurveKind === 'iv'
+          ? Math.max(0.3, ...allPts.map((p) => p.currentA)) * 1.12
+          : Math.max(0.2, ...allPts.map((p) => p.powerW)) * 1.15;
+
+      const xOf = (v: number) => pad.left + ((v - vMin) / (vMax - vMin)) * plotW;
+      const yOf = (val: number) => pad.top + plotH - (Math.max(0, val) / yMax) * plotH;
+
+      ctx.strokeStyle = '#162033';
+      ctx.lineWidth = 1;
+      for (let k = 0; k <= 5; k++) {
+        const y = pad.top + (k / 5) * plotH;
+        ctx.beginPath();
+        ctx.moveTo(pad.left, y);
+        ctx.lineTo(pad.left + plotW, y);
+        ctx.stroke();
+        ctx.fillStyle = '#64748b';
+        ctx.font = '11px ui-monospace, monospace';
+        ctx.textAlign = 'right';
+        ctx.fillText((((5 - k) / 5) * yMax).toFixed(2), pad.left - 8, y + 4);
+      }
+
+      for (let k = 0; k <= 6; k++) {
+        const v = (k / 6) * vMax;
+        const x = xOf(v);
+        ctx.beginPath();
+        ctx.moveTo(x, pad.top);
+        ctx.lineTo(x, pad.top + plotH);
+        ctx.stroke();
+        ctx.fillStyle = '#64748b';
+        ctx.textAlign = 'center';
+        ctx.fillText(v.toFixed(2), x, pad.top + plotH + 17);
+      }
+
+      series.forEach((s, idx) => {
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        let started = false;
+        for (const pt of s.points) {
+          if (pt.voltageV < 0) continue;
+          const val = overlayCurveKind === 'iv' ? pt.currentA : pt.powerW;
+          if (val < -0.05 * yMax) continue;
+          const x = xOf(pt.voltageV);
+          const y = yOf(val);
+          if (!started) {
+            ctx.moveTo(x, y);
+            started = true;
+          } else {
+            ctx.lineTo(x, y);
+          }
+        }
+        ctx.stroke();
+
+        // MPP dot
+        const mx = xOf(s.kpis.vmppV);
+        const my = yOf(overlayCurveKind === 'iv' ? s.kpis.imppA : s.kpis.pMaxW);
+        ctx.fillStyle = s.color;
+        ctx.beginPath();
+        ctx.arc(mx, my, 4, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Legend
+        ctx.font = '11px ui-monospace, monospace';
+        ctx.textAlign = 'left';
+        ctx.fillStyle = s.color;
+        ctx.fillText(`● ${s.label}`, pad.left + 10, pad.top + 14 + idx * 16);
+      });
+
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '11px Inter, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('Cell Voltage V (V)', pad.left + plotW / 2, height - 8);
+
+      ctx.save();
+      ctx.translate(16, pad.top + plotH / 2);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillText(overlayCurveKind === 'iv' ? 'Current I (A)' : 'Power P (W)', 0, 0);
+      ctx.restore();
+    }
+  }, [
+    overlayMode,
+    overlayCurveKind,
+    activeData,
+    irradianceFamily,
+    materialComparison,
+    canvasWidth,
+  ]);
+
+  // Draw Shockley-Queisser Detailed Balance Limit Canvas
+  useEffect(() => {
+    const canvas = sqCanvasRef.current;
+    if (!canvas) return;
+    const height = 200;
+    const ctx = setupHiDpiCanvas(canvas, canvasWidth, height);
+    if (!ctx) return;
+
+    const pad = { top: 22, right: 24, bottom: 34, left: 56 };
+    const plotW = Math.max(100, canvasWidth - pad.left - pad.right);
+    const plotH = Math.max(60, height - pad.top - pad.bottom);
+
+    ctx.fillStyle = '#060a12';
+    ctx.fillRect(0, 0, canvasWidth, height);
+
+    const minEg = 0.4;
+    const maxEg = 3.0;
+    const maxEff = 38;
+    const xOf = (eg: number) => pad.left + ((eg - minEg) / (maxEg - minEg)) * plotW;
+    const yOf = (eff: number) => pad.top + plotH - (Math.max(0, eff) / maxEff) * plotH;
+
     ctx.strokeStyle = '#162033';
     ctx.lineWidth = 1;
-    for (let k = 0; k <= 5; k++) {
-      const y = pad.top + (k / 5) * plotH;
+    for (const effTick of [0, 10, 20, 30]) {
+      const y = yOf(effTick);
       ctx.beginPath();
       ctx.moveTo(pad.left, y);
       ctx.lineTo(pad.left + plotW, y);
       ctx.stroke();
-
-      ctx.fillStyle = '#38bdf8';
-      ctx.font = '11px ui-monospace, monospace';
+      ctx.fillStyle = '#64748b';
+      ctx.font = '10px ui-monospace, monospace';
       ctx.textAlign = 'right';
-      ctx.fillText((((5 - k) / 5) * iMax).toFixed(2), pad.left - 8, y + 4);
-
-      ctx.fillStyle = '#fbbf24';
-      ctx.textAlign = 'left';
-      ctx.fillText((((5 - k) / 5) * pMaxAxis).toFixed(2), pad.left + plotW + 8, y + 4);
+      ctx.fillText(`${effTick}%`, pad.left - 8, y + 3);
     }
 
-    for (let k = 0; k <= 6; k++) {
-      const v = vMin + (k / 6) * (vMax - vMin);
-      const x = xOf(v);
-      ctx.strokeStyle = '#162033';
+    for (const egTick of [0.5, 1.0, 1.34, 1.5, 2.0, 2.5, 3.0]) {
+      const x = xOf(egTick);
       ctx.beginPath();
       ctx.moveTo(x, pad.top);
       ctx.lineTo(x, pad.top + plotH);
       ctx.stroke();
-      ctx.fillStyle = '#64748b';
+      ctx.fillStyle = egTick === 1.34 ? '#34d399' : '#64748b';
       ctx.textAlign = 'center';
-      ctx.fillText(v.toFixed(2), x, pad.top + plotH + 17);
+      ctx.fillText(`${egTick}`, x, pad.top + plotH + 15);
     }
 
-    // Fill Factor rectangle (0..Vmpp x 0..Impp)
-    if (kpis.vmppV > 0 && kpis.imppA > 0) {
-      const rx0 = xOf(0);
-      const ryTop = yOfI(kpis.imppA);
-      const rw = xOf(kpis.vmppV) - rx0;
-      const rh = yOfI(0) - ryTop;
-      ctx.fillStyle = 'rgba(52, 211, 153, 0.08)';
-      ctx.strokeStyle = 'rgba(52, 211, 153, 0.45)';
-      ctx.setLineDash([4, 4]);
-      ctx.fillRect(rx0, ryTop, rw, rh);
-      ctx.strokeRect(rx0, ryTop, rw, rh);
-      ctx.setLineDash([]);
-    }
-
-    // I-V Curve (cyan)
-    ctx.strokeStyle = '#38bdf8';
-    ctx.lineWidth = 2.4;
+    // Fill area under SQ curve
+    ctx.fillStyle = 'rgba(167, 139, 250, 0.1)';
     ctx.beginPath();
-    let startedI = false;
-    for (const pt of pts) {
-      if (pt.currentA < -0.1 * iMax) continue;
-      const x = xOf(pt.voltageV);
-      const y = yOfI(pt.currentA);
-      if (!startedI) {
-        ctx.moveTo(x, y);
-        startedI = true;
-      } else {
-        ctx.lineTo(x, y);
-      }
+    ctx.moveTo(xOf(sqCurve[0].bandgapEv), yOf(0));
+    for (const pt of sqCurve) {
+      ctx.lineTo(xOf(pt.bandgapEv), yOf(pt.sqEfficiencyPct));
     }
-    ctx.stroke();
+    ctx.lineTo(xOf(sqCurve[sqCurve.length - 1].bandgapEv), yOf(0));
+    ctx.closePath();
+    ctx.fill();
 
-    // P-V Curve (amber)
-    ctx.strokeStyle = '#fbbf24';
+    // SQ curve line
+    ctx.strokeStyle = '#a78bfa';
     ctx.lineWidth = 2.2;
     ctx.beginPath();
-    let startedP = false;
-    for (const pt of pts) {
-      if (pt.voltageV < 0 || pt.powerW < -0.05 * pMaxAxis) continue;
-      const x = xOf(pt.voltageV);
-      const y = yOfP(pt.powerW);
-      if (!startedP) {
-        ctx.moveTo(x, y);
-        startedP = true;
-      } else {
-        ctx.lineTo(x, y);
-      }
-    }
+    sqCurve.forEach((pt, idx) => {
+      const x = xOf(pt.bandgapEv);
+      const y = yOf(pt.sqEfficiencyPct);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
     ctx.stroke();
 
-    // MPP markers
-    if (kpis.pMaxW > 0) {
-      const mx = xOf(kpis.vmppV);
-      const myI = yOfI(kpis.imppA);
-      const myP = yOfP(kpis.pMaxW);
+    // Vertical gap bar from measured efficiency to SQ ceiling at active bandgap
+    const ax = xOf(preset.bandgapEv);
+    const ayMeas = yOf(activeData.kpis.efficiencyPct);
+    const aySq = yOf(sqLimit.sqEfficiencyPct);
 
-      ctx.fillStyle = '#34d399';
-      ctx.beginPath();
-      ctx.arc(mx, myI, 5, 0, Math.PI * 2);
-      ctx.fill();
+    ctx.strokeStyle = '#34d399';
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(ax, ayMeas);
+    ctx.lineTo(ax, aySq);
+    ctx.stroke();
+    ctx.setLineDash([]);
 
-      ctx.fillStyle = '#fbbf24';
-      ctx.beginPath();
-      ctx.arc(mx, myP, 5, 0, Math.PI * 2);
-      ctx.fill();
+    ctx.fillStyle = '#a78bfa';
+    ctx.beginPath();
+    ctx.arc(ax, aySq, 5, 0, Math.PI * 2);
+    ctx.fill();
 
-      ctx.fillStyle = '#f8fafc';
-      ctx.font = '11px ui-monospace, monospace';
-      ctx.textAlign = 'left';
-      ctx.fillText(
-        `MPP (${kpis.vmppV.toFixed(3)} V, ${kpis.pMaxW.toFixed(2)} W)`,
-        Math.min(pad.left + plotW - 190, mx + 8),
-        Math.max(pad.top + 14, myP - 8)
-      );
-    }
+    ctx.fillStyle = '#34d399';
+    ctx.beginPath();
+    ctx.arc(ax, ayMeas, 5, 0, Math.PI * 2);
+    ctx.fill();
 
-    // Labels
+    ctx.font = '11px ui-monospace, monospace';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillText(
+      `${preset.name}: η=${activeData.kpis.efficiencyPct.toFixed(1)}% vs SQ=${sqLimit.sqEfficiencyPct.toFixed(1)}% (${sqLimit.measuredToSqPct.toFixed(1)}% of limit)`,
+      pad.left + 8,
+      pad.top + 12
+    );
+
     ctx.fillStyle = '#94a3b8';
     ctx.font = '11px Inter, sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('Cell Voltage V (V)', pad.left + plotW / 2, height - 8);
+    ctx.fillText('Semiconductor Bandgap E_g (eV)', pad.left + plotW / 2, height - 4);
+  }, [sqCurve, preset, activeData.kpis.efficiencyPct, sqLimit, canvasWidth]);
 
-    ctx.save();
-    ctx.translate(16, pad.top + plotH / 2);
-    ctx.rotate(-Math.PI / 2);
-    ctx.fillStyle = '#38bdf8';
-    ctx.fillText('Current I (A)', 0, 0);
-    ctx.restore();
-
-    ctx.save();
-    ctx.translate(canvasWidth - 14, pad.top + plotH / 2);
-    ctx.rotate(Math.PI / 2);
-    ctx.fillStyle = '#fbbf24';
-    ctx.fillText('Power P (W)', 0, 0);
-    ctx.restore();
-  }, [activeData, canvasWidth]);
-
-  const preset = SOLAR_PRESETS[params.material];
+  const handleSaveNotebook = () => {
+    if (!onSaveRun) return;
+    onSaveRun(buildNotebookDraft());
+    setSavedNotice('Saved to Lab Notebook');
+    window.setTimeout(() => setSavedNotice(''), 2000);
+  };
 
   return (
     <div className="module-grid">
@@ -242,7 +539,7 @@ export function SolarCellPanel() {
               <Sun size={17} color="#fbbf24" />
               Shockley Solar Simulator
             </h2>
-            <p className="panel-subtitle">Single-diode Newton-Raphson solver</p>
+            <p className="panel-subtitle">Newton-Raphson solver &amp; SQ detailed balance</p>
           </div>
           {activeData.isImported && <span className="badge badge-warn">CSV SWEEP</span>}
         </div>
@@ -378,6 +675,12 @@ export function SolarCellPanel() {
         <hr className="divider" />
 
         <div className="btn-row">
+          {onSaveRun && (
+            <button type="button" className="btn btn-sm btn-emerald" onClick={handleSaveNotebook}>
+              <BookmarkPlus size={13} />
+              Save Run
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-sm"
@@ -401,7 +704,7 @@ export function SolarCellPanel() {
             }
           >
             <Download size={13} />
-            Export CSV
+            CSV
           </button>
           <button
             type="button"
@@ -409,7 +712,7 @@ export function SolarCellPanel() {
             onClick={() =>
               downloadTextFile(
                 'solar_kpis.json',
-                JSON.stringify({ params, kpis: activeData.kpis }, null, 2),
+                JSON.stringify({ params, kpis: activeData.kpis, sqLimit }, null, 2),
                 'application/json'
               )
             }
@@ -418,7 +721,11 @@ export function SolarCellPanel() {
             JSON
           </button>
         </div>
-        {importMsg && <p className="panel-subtitle">{importMsg}</p>}
+        {(importMsg || savedNotice) && (
+          <p className="panel-subtitle" style={{ color: savedNotice ? '#34d399' : undefined }}>
+            {savedNotice || importMsg}
+          </p>
+        )}
       </div>
 
       {/* Right Visualization & KPI Column */}
@@ -432,6 +739,15 @@ export function SolarCellPanel() {
             <div className="kpi-sub">P_max = {activeData.kpis.pMaxW.toFixed(3)} W</div>
           </div>
           <div className="kpi-card">
+            <div className="kpi-label">Shockley-Queisser Limit</div>
+            <div className="kpi-value" style={{ color: '#a78bfa' }}>
+              {sqLimit.sqEfficiencyPct.toFixed(2)}%
+            </div>
+            <div className="kpi-sub">
+              Achieved: {sqLimit.measuredToSqPct.toFixed(1)}% of SQ (V_oc^SQ={sqLimit.sqVocV.toFixed(2)}V)
+            </div>
+          </div>
+          <div className="kpi-card">
             <div className="kpi-label">Fill Factor FF</div>
             <div className="kpi-value" style={{ color: '#38bdf8' }}>
               {(activeData.kpis.fillFactor * 100).toFixed(2)}%
@@ -439,34 +755,92 @@ export function SolarCellPanel() {
             <div className="kpi-sub">P_max / (V_oc · I_sc)</div>
           </div>
           <div className="kpi-card">
-            <div className="kpi-label">Open-Circuit V_oc</div>
-            <div className="kpi-value">{activeData.kpis.vocV.toFixed(4)} V</div>
-            <div className="kpi-sub">V_mpp = {activeData.kpis.vmppV.toFixed(4)} V</div>
-          </div>
-          <div className="kpi-card">
-            <div className="kpi-label">Short-Circuit I_sc</div>
-            <div className="kpi-value">{activeData.kpis.iscA.toFixed(3)} A</div>
-            <div className="kpi-sub">I_mpp = {activeData.kpis.imppA.toFixed(3)} A</div>
+            <div className="kpi-label">V_oc &amp; I_sc</div>
+            <div className="kpi-value">
+              {activeData.kpis.vocV.toFixed(3)} V / {activeData.kpis.iscA.toFixed(2)} A
+            </div>
+            <div className="kpi-sub">
+              MPP: {activeData.kpis.vmppV.toFixed(3)} V, {activeData.kpis.imppA.toFixed(2)} A
+            </div>
           </div>
         </div>
 
         <div className="canvas-box">
           <div className="panel-header">
             <h3 className="panel-title">
-              Dual I–V &amp; P–V Characteristic Curves (V_T ={' '}
-              {(activeData.kpis.thermalVoltageV * 1000).toFixed(2)} mV)
+              {overlayMode === 'single'
+                ? `Dual I–V & P–V Curves (V_T = ${(activeData.kpis.thermalVoltageV * 1000).toFixed(2)} mV)`
+                : overlayMode === 'irradiance'
+                  ? 'Multi-Sweep Irradiance Family (200 – 1000 W/m²)'
+                  : 'Semiconductor Material Comparison (Si vs GaAs vs Perovskite vs OPV)'}
             </h3>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => exportCanvasPng(ivCanvasRef.current, 'solar_iv_pv_curves.png')}
-            >
-              <ImageIcon size={13} />
-              PNG
-            </button>
+            <div className="btn-row">
+              <div className="segmented">
+                <button
+                  type="button"
+                  className={overlayMode === 'single' ? 'active' : ''}
+                  onClick={() => setOverlayMode('single')}
+                >
+                  Single
+                </button>
+                <button
+                  type="button"
+                  className={overlayMode === 'irradiance' ? 'active' : ''}
+                  onClick={() => setOverlayMode('irradiance')}
+                >
+                  G Family
+                </button>
+                <button
+                  type="button"
+                  className={overlayMode === 'materials' ? 'active' : ''}
+                  onClick={() => setOverlayMode('materials')}
+                >
+                  Materials
+                </button>
+              </div>
+              {overlayMode !== 'single' && (
+                <div className="segmented">
+                  <button
+                    type="button"
+                    className={overlayCurveKind === 'iv' ? 'active' : ''}
+                    onClick={() => setOverlayCurveKind('iv')}
+                  >
+                    I–V
+                  </button>
+                  <button
+                    type="button"
+                    className={overlayCurveKind === 'pv' ? 'active' : ''}
+                    onClick={() => setOverlayCurveKind('pv')}
+                  >
+                    P–V
+                  </button>
+                </div>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => exportCanvasPng(ivCanvasRef.current, 'solar_iv_pv_curves.png')}
+              >
+                <ImageIcon size={13} />
+                PNG
+              </button>
+            </div>
           </div>
           <div className="canvas-wrapper">
-            <canvas ref={ivCanvasRef} style={{ height: '390px' }} />
+            <canvas ref={ivCanvasRef} style={{ height: '370px' }} />
+          </div>
+        </div>
+
+        {/* Shockley-Queisser Detailed Balance Canvas */}
+        <div className="canvas-box">
+          <div className="panel-header">
+            <h3 className="panel-title">
+              Shockley-Queisser Detailed Balance Limit η_SQ(E_g) vs Operating Cell
+            </h3>
+            <span className="badge badge-ok">Peak ~33% @ Eg ≈ 1.34 eV</span>
+          </div>
+          <div className="canvas-wrapper">
+            <canvas ref={sqCanvasRef} style={{ height: '200px' }} />
           </div>
         </div>
       </div>

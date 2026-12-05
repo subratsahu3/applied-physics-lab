@@ -371,3 +371,213 @@ export function importSolarCsv(csvText: string): IvPoint[] {
     })
     .sort((a, b) => a.voltageV - b.voltageV);
 }
+
+/* ============================================================================
+ * Multi-Sweep Irradiance Family, Material Comparison & Shockley-Queisser Limit (v2)
+ * ========================================================================== */
+
+export interface IrradianceSweepItem {
+  irradianceWm2: number;
+  color: string;
+  simulation: SolarSimulationResult;
+}
+
+const IRRADIANCE_COLORS = ['#64748b', '#a78bfa', '#34d399', '#fbbf24', '#38bdf8'];
+
+/** Simulate I-V and P-V curves across a family of irradiance levels (default 200..1000 W/m^2) */
+export function simulateIrradianceFamily(
+  baseParams: SolarCellParams,
+  irradiances: number[] = [200, 400, 600, 800, 1000],
+  numPoints = 140
+): IrradianceSweepItem[] {
+  return irradiances.map((G, idx) => ({
+    irradianceWm2: clamp(G, 10, 2000),
+    color: IRRADIANCE_COLORS[idx % IRRADIANCE_COLORS.length],
+    simulation: simulateSolarCell(
+      { ...baseParams, irradianceWm2: clamp(G, 10, 2000) },
+      numPoints
+    ),
+  }));
+}
+
+export interface MaterialComparisonItem {
+  material: SolarMaterialId;
+  preset: SolarMaterialPreset;
+  color: string;
+  simulation: SolarSimulationResult;
+  sqLimit: ShockleyQueisserResult;
+}
+
+const MATERIAL_COLORS: Record<SolarMaterialId, string> = {
+  'mono-si': '#38bdf8',
+  perovskite: '#34d399',
+  gaas: '#fbbf24',
+  organic: '#fb7185',
+};
+
+/** Compare all 4 semiconductor material presets at identical irradiance, temperature, and area */
+export function compareSolarMaterials(
+  baseParams: SolarCellParams,
+  numPoints = 140
+): MaterialComparisonItem[] {
+  const order: SolarMaterialId[] = ['mono-si', 'gaas', 'perovskite', 'organic'];
+  const tempK = clamp(baseParams.temperatureC, -40, 120) + 273.15;
+  return order.map((mat) => {
+    const preset = SOLAR_PRESETS[mat];
+    const sim = simulateSolarCell(
+      {
+        ...baseParams,
+        material: mat,
+        idealityFactor: preset.defaultIdeality,
+        rsOhm: preset.defaultRsOhm,
+        rshOhm: preset.defaultRshOhm,
+      },
+      numPoints
+    );
+    const sqLimit = computeShockleyQueisserLimit(
+      preset.bandgapEv,
+      tempK,
+      sim.kpis.efficiencyPct
+    );
+    return {
+      material: mat,
+      preset,
+      color: MATERIAL_COLORS[mat],
+      simulation: sim,
+      sqLimit,
+    };
+  });
+}
+
+export interface ShockleyQueisserResult {
+  bandgapEv: number;
+  sqEfficiencyPct: number;
+  sqVocV: number;
+  sqJscMaCm2: number;
+  sqFillFactor: number;
+  measuredToSqPct: number;
+}
+
+const H_J_S = 6.62607015e-34;
+const C_M_S = 299792458;
+
+/**
+ * Exact integral I_2(x_g) = \int_{x_g}^\infty x^2 / (e^x - 1) dx
+ * via convergent polylogarithm expansion \sum_{m>=1} e^{-m x_g} (x_g^2/m + 2 x_g/m^2 + 2/m^3).
+ */
+function boseEinsteinFluxIntegral(xg: number): number {
+  const x = clamp(xg, 0.05, 200);
+  let sum = 0;
+  for (let m = 1; m <= 60; m++) {
+    const mx = m * x;
+    if (mx > 90) break;
+    const term = Math.exp(-mx) * ((x * x) / m + (2 * x) / (m * m) + 2 / (m * m * m));
+    sum += term;
+    if (term < 1e-16 * Math.max(sum, 1e-30)) break;
+  }
+  return safeFinite(sum, 0);
+}
+
+/**
+ * Compute single-junction Shockley-Queisser detailed-balance efficiency limit
+ * for a planar cell with back reflector (2*pi hemispherical radiative emission)
+ * under 1-sun AM1.5-normalized solar illumination (T_sun_eff = 6000 K, atmospheric
+ * spectral window factor accounting for H2O/O2 IR & UV absorption giving ~33.2% peak near 1.34 eV).
+ */
+export function computeShockleyQueisserLimit(
+  bandgapEv: number,
+  cellTempK = 298.15,
+  measuredEfficiencyPct?: number
+): ShockleyQueisserResult {
+  const Eg = clamp(bandgapEv, 0.3, 4.0);
+  const Tc = clamp(cellTempK, 200, 450);
+  const Ts = 6000; // Effective solar photosphere temperature in SQ detailed balance
+
+  const kTsEv = (K_B_J_K * Ts) / Q_E_C;
+  const kTcEv = (K_B_J_K * Tc) / Q_E_C;
+  const vt = kTcEv;
+
+  // Prefactor 2*pi*(k_B*T)^3 / (h^3 * c^2) in photons / (m^2 s)
+  const fluxCoeffS =
+    (2 * Math.PI * Math.pow(K_B_J_K * Ts, 3)) / (Math.pow(H_J_S, 3) * C_M_S * C_M_S);
+  const fluxCoeffC =
+    (2 * Math.PI * Math.pow(K_B_J_K * Tc, 3)) / (Math.pow(H_J_S, 3) * C_M_S * C_M_S);
+
+  // Total 6000 K blackbody irradiance is sigma * Ts^4; AM1.5G 1-sun has P_in = 1000 W/m^2
+  // with ~8% higher visible/NIR photon density per watt than unfiltered 6000 K due to IR H2O bands
+  const sigmaSB = (2 * Math.pow(Math.PI, 5) * Math.pow(K_B_J_K, 4)) / (15 * Math.pow(H_J_S, 3) * C_M_S * C_M_S);
+  const pInSun = 1000; // W/m^2 (AM1.5G STC)
+  const dilution = (pInSun / (sigmaSB * Math.pow(Ts, 4))) * 1.07;
+
+  const xgS = Eg / kTsEv;
+  const xgC = Eg / kTcEv;
+
+  const jscAm2 = Q_E_C * dilution * fluxCoeffS * boseEinsteinFluxIntegral(xgS);
+  // 2*pi hemispherical radiative emission from cell front (ideal back-reflector SQ geometry)
+  const j0Am2 = Math.max(1e-35, Q_E_C * fluxCoeffC * boseEinsteinFluxIntegral(xgC));
+
+  const vocV = Math.max(0, vt * Math.log(Math.max(1, jscAm2 / j0Am2 + 1)));
+
+  // Maximize P(V) = V * (J_sc - J_0 * (exp(V / V_T) - 1)) over [0, V_oc] via golden-section search
+  const evalPower = (V: number): number => {
+    const jRad = j0Am2 * (Math.exp(clamp(V / vt, -50, 80)) - 1);
+    return Math.max(0, V * (jscAm2 - jRad));
+  };
+
+  let a = 0;
+  let b = vocV;
+  const phi = (Math.sqrt(5) - 1) / 2;
+  let c = b - phi * (b - a);
+  let d = a + phi * (b - a);
+  let fc = evalPower(c);
+  let fd = evalPower(d);
+  for (let iter = 0; iter < 45; iter++) {
+    if (fc > fd) {
+      b = d;
+      d = c;
+      fd = fc;
+      c = b - phi * (b - a);
+      fc = evalPower(c);
+    } else {
+      a = c;
+      c = d;
+      fc = fd;
+      d = a + phi * (b - a);
+      fd = evalPower(d);
+    }
+  }
+  const vmpp = 0.5 * (a + b);
+  const pMaxWm2 = evalPower(vmpp);
+  const sqEfficiencyPct = clamp((pMaxWm2 / pInSun) * 100, 0, 100);
+  const sqFillFactor = clamp(safeDiv(pMaxWm2, vocV * jscAm2, 0), 0, 1);
+  const sqJscMaCm2 = jscAm2 * 0.1; // A/m^2 -> mA/cm^2
+
+  const measuredToSqPct =
+    measuredEfficiencyPct !== undefined
+      ? clamp(safeDiv(measuredEfficiencyPct, sqEfficiencyPct, 0) * 100, 0, 100)
+      : 0;
+
+  return {
+    bandgapEv: Eg,
+    sqEfficiencyPct: safeFinite(sqEfficiencyPct, 0),
+    sqVocV: safeFinite(vocV, 0),
+    sqJscMaCm2: safeFinite(sqJscMaCm2, 0),
+    sqFillFactor: safeFinite(sqFillFactor, 0),
+    measuredToSqPct: safeFinite(measuredToSqPct, 0),
+  };
+}
+
+export function computeShockleyQueisserCurve(
+  minEg = 0.4,
+  maxEg = 3.0,
+  steps = 65,
+  cellTempK = 298.15
+): ShockleyQueisserResult[] {
+  const n = Math.max(10, Math.floor(steps));
+  const out: ShockleyQueisserResult[] = [];
+  for (let i = 0; i < n; i++) {
+    const eg = minEg + (i / (n - 1)) * (maxEg - minEg);
+    out.push(computeShockleyQueisserLimit(eg, cellTempK));
+  }
+  return out;
+}
